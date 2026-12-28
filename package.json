@@ -1,0 +1,25 @@
+{
+  "name": "HD-rate-pro",
+  "version": "3.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "admin": "node src/create-admin.js",
+    "test": "node --test",
+    "migrate": "node src/migrate.js",
+    "preadmin": "npm run migrate",
+    "import:legacy": "node src/import-legacy.js",
+    "config:push": "node src/push-config.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^5.1.0",
+    "pg": "^8.16.3"
+  }
+}

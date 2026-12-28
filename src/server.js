@@ -1,0 +1,1203 @@
+import express from 'express'
+import { fileURLToPath } from 'node:url'
+import {
+  getConfig,
+  isRelationalConfig,
+  migrateLegacyConfig,
+  replaceConfig
+} from './config-store.js'
+import { validatedConfig } from './config-validation.js'
+import { lock, migrate, pool, q, sqlite, tx } from './db.js'
+import { ageMonths, calculate, documents, packages } from './finance.js'
+import {
+  digest,
+  hashPassword,
+  normalizeUsername,
+  passwordValid,
+  token,
+  usernameValid,
+  verifyPassword
+} from './security.js'
+const app = express(),
+  prod = process.env.NODE_ENV === 'production',
+  port = Number(process.env.PORT || 3000),
+  origin = process.env.APP_ORIGIN || 'http://localhost:' + port,
+  proxy = process.env.PROXY_SECRET || ''
+if (prod && !origin.startsWith('https://'))
+  throw Error('APP_ORIGIN cần HTTPS ở production')
+if (proxy && proxy.length < 32) throw Error('PROXY_SECRET cần ít nhất 32 ký tự')
+app.disable('x-powered-by')
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy':
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+  })
+  next()
+})
+app.get('/health', async (req, res) => {
+  try {
+    await q('select 1')
+    res.json({ ok: true })
+  } catch {
+    res.status(503).json({ ok: false })
+  }
+})
+const fail = (status, message) => Object.assign(Error(message), { status })
+const check = (ok, msg = 'Dữ liệu không hợp lệ') => {
+  if (!ok) throw fail(400, msg)
+}
+const text = (s, max = 100, required = false) => {
+  check(
+    typeof s === 'string' && s.length <= max && (!required || s.trim()),
+    'Văn bản không hợp lệ'
+  )
+  return s.trim()
+}
+const int = (n, min = 0, max = 1e9) => {
+  check(Number.isSafeInteger(n) && n >= min && n <= max, 'Số không hợp lệ')
+  return n
+}
+const id = n => {
+  check(/^\d{1,15}$/.test(String(n)) && Number(n) > 0, 'ID không hợp lệ')
+  return Number(n)
+}
+const date = s => {
+  check(
+    typeof s === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(s) &&
+      Number.isFinite(Date.parse(s)) &&
+      new Date(s).toISOString().slice(0, 10) === s,
+    'Ngày không hợp lệ'
+  )
+  return s
+}
+const month = s => {
+  check(
+    typeof s === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(s),
+    'Tháng không hợp lệ'
+  )
+  return s
+}
+const stamp = () => new Date().toISOString(),
+  today = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10),
+  future = d => new Date(Date.now() + d * 86400000).toISOString()
+const plus = (base, m, d) => {
+  const a = new Date(new Date(base).getTime() + 7 * 3600000)
+  const day = a.getUTCDate()
+  a.setUTCDate(1)
+  a.setUTCMonth(a.getUTCMonth() + m)
+  const end = new Date(
+    Date.UTC(a.getUTCFullYear(), a.getUTCMonth() + 1, 0)
+  ).getUTCDate()
+  a.setUTCDate(Math.min(day, end) + d)
+  return new Date(+a - 7 * 3600000).toISOString()
+}
+const F = [
+  'finance',
+  'documents',
+  'crm',
+  'quotations',
+  'targets',
+  'schedule',
+  'address',
+  'links'
+]
+const statusList = [
+  'Tiềm năng',
+  'Đang tư vấn',
+  'Chờ hồ sơ',
+  'Chờ thẩm định',
+  'Bổ sung hồ sơ',
+  'Đã duyệt',
+  'Chờ ký HĐ',
+  'Đã ký HĐ',
+  'Đã giải ngân',
+  'Không duyệt',
+  'Đang thu hồi'
+]
+const join =
+  'select u.*,p.name as plan_name,p.price,p.features,p.active as plan_active,p.max_sessions from admin.users u left join admin.plans p on p.id=u.plan_id'
+const publicUser = u => ({
+  id: String(u.id),
+  username: u.username,
+  name: u.name,
+  role: u.role,
+  active: !!u.active,
+  mustChange: !!u.must_change,
+  plan: u.plan_name,
+  planId: u.plan_id ? String(u.plan_id) : null,
+  price: u.price,
+  expiresAt: u.expires_at,
+  subscribed:
+    u.role === 'admin' ||
+    (!!u.plan_active && Date.parse(u.expires_at) > Date.now()),
+  features: u.role === 'admin' ? F : u.features || []
+})
+const one = async (sql, args = [], c = { query: q }) =>
+  (await c.query(sql, args)).rows[0]
+const audit = (c, actor, action, target = '') =>
+  c.query(
+    'insert into admin.audit(actor_id,action,target,created_at) values($1,$2,$3,$4)',
+    [actor, action, String(target), stamp()]
+  )
+const cookie = {
+  httpOnly: true,
+  secure: prod,
+  sameSite: 'lax',
+  path: '/',
+  maxAge: 7 * 86400000
+}
+const raw = req =>
+  (req.headers.cookie || '').match(
+    /(?:^|;\s*)nesta_session=([a-f0-9]{64})(?:;|$)/
+  )?.[1]
+const me = req => publicUser(req.user)
+const admin = (req, res, next) => {
+  if (req.user.role !== 'admin') throw fail(403, 'Chỉ quản trị viên')
+  next()
+}
+const feature = name => (req, res, next) => {
+  const u = me(req)
+  if (!u.subscribed || !u.features.includes(name))
+    throw fail(403, 'Gói thuê hết hạn hoặc không có quyền')
+  next()
+}
+async function getConfigValue (name) {
+  if (isRelationalConfig(name)) {
+    const result = await getConfig(name)
+    return result.revision ? result.value : null
+  }
+  if (name === 'schedule') {
+    const result = await one(
+      'select value from admin.private_config where key=$1',
+      ['schedule']
+    )
+    return Array.isArray(result?.value) ? result.value : null
+  }
+  return null
+}
+const getPackages = async () => {
+  const value = await getConfigValue('rates')
+  return value ?? packages()
+}
+app.use(
+  '/api',
+  (req, res, next) => {
+    res.set('Cache-Control', 'no-store')
+    if (proxy && req.get('x-nesta-proxy') !== proxy)
+      throw fail(403, 'Truy cập qua website chính thức')
+    if (
+      !['GET', 'HEAD'].includes(req.method) &&
+      (!req.is('application/json') || req.get('origin') !== origin)
+    )
+      throw fail(403, 'Nguồn yêu cầu không hợp lệ')
+    next()
+  },
+  express.json({ limit: '512kb' })
+)
+const dummy = await hashPassword(token())
+let minute = 0,
+  hits = 0
+app.post('/api/auth/login', async (req, res) => {
+  if (Date.now() - minute > 60000) {
+    minute = Date.now()
+    hits = 0
+  }
+  if (++hits > 120) throw fail(429, 'Quá nhiều yêu cầu')
+  const username = normalizeUsername(req.body?.username),
+    password = req.body?.password
+  check(
+    usernameValid(username) &&
+      typeof password === 'string' &&
+      password.length <= 128,
+    'Thông tin đăng nhập không hợp lệ'
+  )
+  const r = await tx(async c => {
+    if (!sqlite)
+      await c.query('select pg_advisory_xact_lock(hashtext($1))', [username])
+    await c.query('delete from admin.login_attempts where attempted_at<$1', [
+      future(-15 / 1440)
+    ])
+    const n = await one(
+      'select count(*) n from admin.login_attempts where username=$1',
+      [username],
+      c
+    )
+    if (Number(n.n) >= 8) return { error: 429 }
+    const u = await one(
+      'select * from admin.users where username=$1' + lock,
+      [username],
+      c
+    )
+    const valid = await verifyPassword(password, u?.password_hash || dummy)
+    if (!u || !valid || !u.active) {
+      await c.query(
+        'insert into admin.login_attempts(username,attempted_at) values($1,$2)',
+        [username, stamp()]
+      )
+      return { error: 401 }
+    }
+    await c.query('delete from admin.login_attempts where username=$1', [
+      username
+    ])
+    await c.query(
+      'delete from admin.sessions where expires_at<=$1 or (user_id=$2 and token_hash=$3)',
+      [stamp(), u.id, digest(raw(req) || '')]
+    )
+    const profile = await one(join + ' where u.id=$1', [u.id], c)
+    const count = await one(
+      'select count(*) n from admin.sessions where user_id=$1',
+      [u.id],
+      c
+    )
+    if (Number(count.n) >= (u.role === 'admin' ? 3 : profile.max_sessions || 2))
+      return { error: 409 }
+    const t = token()
+    await c.query(
+      'insert into admin.sessions(user_id,token_hash,device,created_at,expires_at,last_seen) values($1,$2,$3,$4,$5,$6)',
+      [
+        u.id,
+        digest(t),
+        String(req.get('user-agent') || 'Unknown').slice(0, 240),
+        stamp(),
+        future(7),
+        stamp()
+      ]
+    )
+    await c.query('update admin.users set last_login=$1 where id=$2', [
+      stamp(),
+      u.id
+    ])
+    await audit(c, u.id, 'login')
+    return { t, u: profile }
+  })
+  if (r.error)
+    throw fail(
+      r.error,
+      {
+        401: 'Sai tài khoản hoặc mật khẩu, hoặc tài khoản đã khóa',
+        409: 'Đã đạt giới hạn thiết bị',
+        429: 'Thử lại sau 15 phút'
+      }[r.error]
+    )
+  res.cookie('nesta_session', r.t, cookie).json(publicUser(r.u))
+})
+// Public price catalog. Only the approved service-plan fields are exposed, not accounts or financial configuration.
+function publicContactUrl () {
+  const value = String(process.env.PUBLIC_CONTACT_URL || '').trim()
+  if (!value) return null
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' && !url.username && !url.password
+      ? url.href
+      : null
+  } catch {
+    return null
+  }
+}
+app.get('/api/public/plans', async (req, res) => {
+  const rows = (
+    await q(
+      'select name,price,max_sessions,features from admin.plans where active=true order by price asc,id asc'
+    )
+  ).rows
+  const plans = rows.map(p => ({
+    name: p.name,
+    price: Number(p.price),
+    max_sessions: Number(p.max_sessions),
+    features: Array.isArray(p.features)
+      ? F.filter(k => p.features.includes(k))
+      : []
+  }))
+  res.json({ plans, contactUrl: publicContactUrl() })
+})
+app.use('/api', async (req, res, next) => {
+  if (!raw(req)) throw fail(401, 'Vui lòng đăng nhập')
+  req.tokenHash = digest(raw(req))
+  req.user = await one(
+    join +
+      ' join admin.sessions s on s.user_id=u.id where s.token_hash=$1 and s.expires_at>$2 and u.active=true',
+    [req.tokenHash, stamp()]
+  )
+  if (!req.user) throw fail(401, 'Phiên đã hết hạn hoặc tài khoản bị khóa')
+  await q(
+    'update admin.sessions set last_seen=$1 where token_hash=$2 and last_seen<$3',
+    [stamp(), req.tokenHash, future(-5 / 1440)]
+  )
+  next()
+})
+app.get('/api/auth/me', (req, res) => res.json(me(req)))
+app.post('/api/auth/logout', async (req, res) => {
+  await q('delete from admin.sessions where token_hash=$1', [req.tokenHash])
+  res
+    .clearCookie('nesta_session', {
+      httpOnly: true,
+      secure: prod,
+      sameSite: 'lax',
+      path: '/'
+    })
+    .json({ ok: true })
+})
+app.post('/api/auth/change-password', async (req, res) => {
+  const { current, password } = req.body
+  check(
+    passwordValid(password) && current !== password,
+    'Mật khẩu mới 12–128 ký tự và khác mật khẩu hiện tại'
+  )
+  check(
+    await verifyPassword(current, req.user.password_hash),
+    'Sai mật khẩu hiện tại'
+  )
+  const h = await hashPassword(password)
+  await tx(async c => {
+    const r = await c.query(
+      'update admin.users set password_hash=$1,must_change=false where id=$2 and password_hash=$3',
+      [h, req.user.id, req.user.password_hash]
+    )
+    if (!r.rowCount) throw fail(409, 'Mật khẩu đã thay đổi')
+    await c.query(
+      'delete from admin.sessions where user_id=$1 and token_hash<>$2',
+      [req.user.id, req.tokenHash]
+    )
+    await audit(c, req.user.id, 'change_password')
+  })
+  res.json({ ok: true })
+})
+app.use('/api', (req, res, next) => {
+  if (req.user.must_change) throw fail(403, 'Cần đổi mật khẩu tạm thời')
+  next()
+})
+app.get('/api/auth/sessions', async (req, res) =>
+  res.json(
+    (
+      await q(
+        'select id,device,created_at,last_seen,expires_at,(token_hash=$2) as current from admin.sessions where user_id=$1 and expires_at>$3 order by id desc',
+        [req.user.id, req.tokenHash, stamp()]
+      )
+    ).rows
+  )
+)
+app.delete('/api/auth/sessions/:id', async (req, res) => {
+  await q('delete from admin.sessions where id=$1 and user_id=$2', [
+    id(req.params.id),
+    req.user.id
+  ])
+  res.json({ ok: true })
+})
+app.patch('/api/profile', async (req, res) => {
+  await q('update admin.users set name=$1 where id=$2', [
+    text(req.body.name, 100, true),
+    req.user.id
+  ])
+  res.json({ ok: true })
+})
+app.get('/api/plans', async (req, res) =>
+  res.json(
+    (await q('select * from admin.plans where active=true order by price')).rows
+  )
+)
+app.get('/api/subscription/payments', async (req, res) =>
+  res.json(
+    (
+      await q(
+        'select id,plan_name,amount,months,days,new_expiry,reference,paid_at from admin.payments where user_id=$1 order by id desc limit 100',
+        [req.user.id]
+      )
+    ).rows
+  )
+)
+app.get('/api/finance/packages', feature('finance'), async (req, res) =>
+  res.json(
+    Object.entries(await getPackages()).map(([id, p]) => ({
+      id,
+      label: p.label,
+      insured: p.entries.some(e => e.coef != null)
+    }))
+  )
+)
+app.post('/api/finance/calculate', feature('finance'), async (req, res) => {
+  try {
+    res.json(calculate(req.body, await getPackages()))
+  } catch (e) {
+    throw fail(400, e.message)
+  }
+})
+app.post('/api/finance/age', feature('finance'), (req, res) => {
+  try {
+    res.json({ months: ageMonths(req.body.dob) })
+  } catch (e) {
+    throw fail(400, e.message)
+  }
+})
+app.post('/api/finance/documents', feature('documents'), async (req, res) => {
+  try {
+    res.json(
+      documents(
+        req.body.loan,
+        req.body.dp,
+        req.body.vehicleType,
+        await getConfigValue('documents')
+      )
+    )
+  } catch (e) {
+    throw fail(400, e.message)
+  }
+})
+app.get('/api/links', feature('links'), async (req, res) =>
+  res.json(
+    ((await getConfigValue('links')) || [])
+      .filter(
+        x =>
+          typeof x.title === 'string' &&
+          typeof x.url === 'string' &&
+          x.url.startsWith('https://')
+      )
+      .map(({ title, url, description }) => ({ title, url, description }))
+  )
+)
+app.get('/api/schedule', feature('schedule'), async (req, res) => {
+  const rows = await getConfigValue('schedule')
+  res.json({
+    available: !!rows,
+    rows: (rows || [])
+      .filter(x => x.username === req.user.username)
+      .map(({ day, location, shift }) => ({ day, location, shift }))
+  })
+})
+const code = s => {
+  check(
+    typeof s === 'string' && /^\d{1,12}$/.test(s),
+    'Mã địa chỉ không hợp lệ'
+  )
+  return s
+}
+async function address (path, body) {
+  if (!process.env.ADDRESS_API_KEY)
+    throw fail(503, 'Chưa cấu hình khóa API địa chỉ')
+  try {
+    const r = await fetch('https://tinhthanhpho.com/api/v1' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + process.env.ADDRESS_API_KEY
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(12000)
+    })
+    if (!r.ok) throw Error()
+    return await r.json()
+  } catch {
+    throw fail(502, 'Dịch vụ địa chỉ không khả dụng')
+  }
+}
+app.get('/api/address/provinces', feature('address'), async (req, res) =>
+  res.json(await address('/provinces?limit=100'))
+)
+app.get('/api/address/districts/:code', feature('address'), async (req, res) =>
+  res.json(
+    await address(
+      '/provinces/' + code(req.params.code) + '/districts?limit=100'
+    )
+  )
+)
+app.get('/api/address/wards/:code', feature('address'), async (req, res) =>
+  res.json(
+    await address('/districts/' + code(req.params.code) + '/wards?limit=100')
+  )
+)
+app.post('/api/address/convert', feature('address'), async (req, res) => {
+  const b = req.body
+  check(b.consent === true, 'Cần đồng ý gửi địa chỉ đến nhà cung cấp')
+  res.json(
+    await address('/convert/address', {
+      provinceCode: code(b.provinceCode),
+      districtCode: code(b.districtCode),
+      wardCode: code(b.wardCode),
+      streetAddress: text(b.streetAddress, 200)
+    })
+  )
+})
+function customerInput (b) {
+  check(
+    ['MC', 'DL', 'Khác'].includes(b.product) && statusList.includes(b.status),
+    'Sản phẩm hoặc trạng thái không hợp lệ'
+  )
+  return [
+    text(b.name, 100, true),
+    text(b.phone || '', 30),
+    text(b.pos || '', 100),
+    b.product,
+    b.status,
+    int(b.loan),
+    date(b.contact_date),
+    b.status === 'Đã giải ngân' ? date(b.disbursed_date) : null,
+    text(b.contract_code || '', 80),
+    b.followup_date ? date(b.followup_date) : null,
+    text(b.note || '', 1000)
+  ]
+}
+app.get('/api/customers', feature('crm'), async (req, res) => {
+  const page = int(Number(req.query.page || 1), 1, 100000),
+    size = int(Number(req.query.size || 20), 1, 100),
+    search =
+      '%' +
+      String(req.query.search || '')
+        .toLowerCase()
+        .slice(0, 100) +
+      '%'
+  const args = [req.user.id, search]
+  let where =
+    ' where user_id=$1 and (lower(name) like $2 or lower(phone) like $2 or lower(contract_code) like $2 or lower(pos) like $2)'
+  if (req.query.status) {
+    check(statusList.includes(req.query.status))
+    args.push(req.query.status)
+    where += ' and status=$' + args.length
+  }
+  if (req.query.month) {
+    args.push(month(req.query.month) + '%')
+    where += ' and contact_date like $' + args.length
+  }
+  const n = await one('select count(*) n from admin.customers' + where, args),
+    r = await q(
+      'select * from admin.customers' +
+        where +
+        ' order by id desc limit $' +
+        (args.length + 1) +
+        ' offset $' +
+        (args.length + 2),
+      [...args, size, (page - 1) * size]
+    )
+  res.json({ items: r.rows, total: Number(n.n), page, size })
+})
+app.post('/api/customers', feature('crm'), async (req, res) => {
+  const a = customerInput(req.body)
+  res
+    .status(201)
+    .json(
+      await one(
+        'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning id',
+        [req.user.id, ...a, stamp(), stamp()]
+      )
+    )
+})
+app.get('/api/customers/:id', feature('crm'), async (req, res) => {
+  const r = await one(
+    'select * from admin.customers where id=$1 and user_id=$2',
+    [id(req.params.id), req.user.id]
+  )
+  if (!r) throw fail(404, 'Không tìm thấy khách hàng')
+  res.json(r)
+})
+app.patch('/api/customers/:id', feature('crm'), async (req, res) => {
+  const a = customerInput(req.body),
+    r = await q(
+      'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,updated_at=$12 where id=$13 and user_id=$14',
+      [...a, stamp(), id(req.params.id), req.user.id]
+    )
+  if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
+  res.json({ ok: true })
+})
+app.delete('/api/customers/:id', feature('crm'), async (req, res) => {
+  const r = await q('delete from admin.customers where id=$1 and user_id=$2', [
+    id(req.params.id),
+    req.user.id
+  ])
+  if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
+  res.json({ ok: true })
+})
+app.get('/api/dashboard', feature('crm'), async (req, res) => {
+  const m = month(req.query.month || today().slice(0, 7))
+  const uid = req.user.id
+  const [contact, sales, target, recent, due] = await Promise.all([
+    q(
+      'select status,count(*) n from admin.customers where user_id=$1 and contact_date like $2 group by status',
+      [uid, m + '%']
+    ),
+    q(
+      "select product,sum(loan) amount,count(*) n from admin.customers where user_id=$1 and status='Đã giải ngân' and disbursed_date like $2 group by product",
+      [uid, m + '%']
+    ),
+    one('select mc,dl from admin.targets where user_id=$1 and month=$2', [
+      uid,
+      m
+    ]),
+    q(
+      'select id,name,product,status,loan,contact_date from admin.customers where user_id=$1 order by id desc limit 5',
+      [uid]
+    ),
+    one(
+      "select count(*) n from admin.customers where user_id=$1 and followup_date<=$2 and status not in ('Đã giải ngân','Không duyệt')",
+      [uid, today()]
+    )
+  ])
+  res.json({
+    month: m,
+    contact: contact.rows,
+    sales: sales.rows,
+    target: target || { mc: 0, dl: 0 },
+    recent: recent.rows,
+    due: Number(due.n)
+  })
+})
+app.get('/api/targets/:month', feature('targets'), async (req, res) =>
+  res.json(
+    (await one(
+      'select mc,dl from admin.targets where user_id=$1 and month=$2',
+      [req.user.id, month(req.params.month)]
+    )) || { mc: 0, dl: 0 }
+  )
+)
+app.put('/api/targets/:month', feature('targets'), async (req, res) => {
+  await q(
+    'insert into admin.targets(user_id,month,mc,dl) values($1,$2,$3,$4) on conflict(user_id,month) do update set mc=excluded.mc,dl=excluded.dl',
+    [
+      req.user.id,
+      month(req.params.month),
+      int(req.body.mc, 0, 1e10),
+      int(req.body.dl, 0, 1e10)
+    ]
+  )
+  res.json({ ok: true })
+})
+// One quote owns all selected terms; legacy single-term headers remain readable.
+function quoteRecords (rows) {
+  const grouped = new Map()
+  for (const raw of rows) {
+    const { option_tenor, option_monthly, option_total, ...header } = raw
+    let quote = grouped.get(String(header.id))
+    if (!quote) {
+      quote = { ...header, terms: [] }
+      grouped.set(String(header.id), quote)
+    }
+    if (option_tenor != null)
+      quote.terms.push({
+        tenor: Number(option_tenor),
+        monthly: Number(option_monthly),
+        total: Number(option_total)
+      })
+  }
+  return [...grouped.values()].map(quote => {
+    if (!quote.terms.length)
+      quote.terms = [
+        {
+          tenor: Number(quote.tenor),
+          monthly: Number(quote.monthly),
+          total: Number(quote.total)
+        }
+      ]
+    return quote
+  })
+}
+const quoteJoin = source =>
+  'select h.*,t.tenor as option_tenor,t.monthly as option_monthly,t.total as option_total from (' +
+  source +
+  ') h left join admin.quote_terms t on t.quote_id=h.id order by h.id desc,t.tenor asc'
+app.get('/api/quotes', feature('quotations'), async (req, res) =>
+  res.json(
+    quoteRecords(
+      (
+        await q(
+          quoteJoin(
+            'select * from admin.quotes where user_id=$1 order by id desc limit 100'
+          ),
+          [req.user.id]
+        )
+      ).rows
+    )
+  )
+)
+app.get('/api/quotes/:id', feature('quotations'), async (req, res) => {
+  const [quote] = quoteRecords(
+    (
+      await q(
+        quoteJoin('select * from admin.quotes where user_id=$1 and id=$2'),
+        [req.user.id, id(req.params.id)]
+      )
+    ).rows
+  )
+  if (!quote) throw fail(404, 'Không tìm thấy báo giá')
+  res.json(quote)
+})
+app.post(
+  '/api/quotes',
+  feature('quotations'),
+  feature('finance'),
+  async (req, res) => {
+    const b = req.body || {}
+    // The old API sent tenor; the new UI sends tenors[].
+    const requested = b.tenors === undefined ? [b.tenor] : b.tenors
+    check(
+      Array.isArray(requested) &&
+        requested.length >= 1 &&
+        requested.length <= 120 &&
+        requested.every(t => Number.isSafeInteger(t) && t >= 1 && t <= 120),
+      'Chọn ít nhất một kỳ hạn hợp lệ'
+    )
+    check(new Set(requested).size === requested.length, 'Kỳ hạn bị trùng')
+    const customer = text(b.customer || '', 100),
+      vehicle = text(b.vehicle, 100, true)
+    let r
+    try {
+      r = calculate(b, await getPackages())
+    } catch (e) {
+      throw fail(400, e.message)
+    }
+    const terms = requested
+      .slice()
+      .sort((a, b) => a - b)
+      .map(tenor => {
+        const row = r.rows.find(x => x.tenor === tenor)
+        check(
+          row,
+          'Kỳ hạn ' + tenor + ' tháng không đủ điều kiện. Vui lòng tính lại.'
+        )
+        return { tenor: row.tenor, monthly: row.monthly, total: row.total }
+      })
+    const first = terms[0]
+    const saved = await tx(async c => {
+      const header = await one(
+        'insert into admin.quotes(user_id,customer,vehicle,price,down,package_id,tenor,insured,monthly,total,created_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *',
+        [
+          req.user.id,
+          customer,
+          vehicle,
+          r.price,
+          r.down,
+          b.packageId,
+          first.tenor,
+          !!b.insured,
+          first.monthly,
+          first.total,
+          stamp()
+        ],
+        c
+      )
+      for (const term of terms)
+        await c.query(
+          'insert into admin.quote_terms(quote_id,tenor,monthly,total) values($1,$2,$3,$4)',
+          [header.id, term.tenor, term.monthly, term.total]
+        )
+      return { ...header, terms }
+    })
+    res.status(201).json(saved)
+  }
+)
+app.delete('/api/quotes/:id', feature('quotations'), async (req, res) => {
+  const r = await q('delete from admin.quotes where user_id=$1 and id=$2', [
+    req.user.id,
+    id(req.params.id)
+  ])
+  if (!r.rowCount) throw fail(404, 'Không tìm thấy báo giá')
+  res.json({ ok: true })
+})
+app.get('/api/notifications', feature('crm'), async (req, res) =>
+  res.json(
+    (
+      await q(
+        "select c.id,c.name,c.followup_date,c.status,c.note,(n.customer_id is not null) as read from admin.customers c left join admin.notification_reads n on n.customer_id=c.id and n.user_id=c.user_id and n.followup_date=c.followup_date where c.user_id=$1 and c.followup_date<=$2 and c.status not in ('Đã giải ngân','Không duyệt') order by c.followup_date limit 100",
+        [req.user.id, today()]
+      )
+    ).rows
+  )
+)
+app.post('/api/notifications/read', feature('crm'), async (req, res) => {
+  await q(
+    "insert into admin.notification_reads(user_id,customer_id,followup_date) select user_id,id,followup_date from admin.customers where user_id=$1 and followup_date<=$2 and status not in ('Đã giải ngân','Không duyệt') on conflict(user_id,customer_id,followup_date) do nothing",
+    [req.user.id, today()]
+  )
+  res.json({ ok: true })
+})
+app.get('/api/settings', async (req, res) =>
+  res.json(
+    (await one(
+      'select dark,reminders from admin.preferences where user_id=$1',
+      [req.user.id]
+    )) || { dark: false, reminders: true }
+  )
+)
+app.put('/api/settings', async (req, res) => {
+  const { dark, reminders } = req.body
+  check(typeof dark === 'boolean' && typeof reminders === 'boolean')
+  await q(
+    'insert into admin.preferences(user_id,dark,reminders) values($1,$2,$3) on conflict(user_id) do update set dark=excluded.dark,reminders=excluded.reminders',
+    [req.user.id, dark, reminders]
+  )
+  res.json({ ok: true })
+})
+app.use('/api/admin', admin)
+app.get('/api/admin/dashboard', async (req, res) => {
+  const users = (await q(join + " where u.role='user'")).rows.map(publicUser),
+    first = today().slice(0, 7) + '-01',
+    start = new Date(first + 'T00:00:00+07:00').toISOString(),
+    six = new Date(start)
+  six.setUTCMonth(six.getUTCMonth() - 5)
+  const pays = (
+      await q('select amount,paid_at from admin.payments where paid_at>=$1', [
+        six.toISOString()
+      ])
+    ).rows,
+    series = {}
+  for (const p of pays) {
+    const m = new Date(Date.parse(p.paid_at) + 7 * 3600000)
+      .toISOString()
+      .slice(0, 7)
+    series[m] = (series[m] || 0) + Number(p.amount)
+  }
+  res.json({
+    total: users.length,
+    active: users.filter(x => x.active && x.subscribed).length,
+    soon: users.filter(
+      x =>
+        x.active &&
+        x.subscribed &&
+        Date.parse(x.expiresAt) <= Date.now() + 7 * 86400000
+    ).length,
+    inactive: users.filter(x => !x.active || !x.subscribed).length,
+    revenue: series[first.slice(0, 7)] || 0,
+    payments: pays.filter(x => x.paid_at >= start).length,
+    series: Object.entries(series)
+      .sort()
+      .map(([month_key, revenue]) => ({ month_key, revenue }))
+  })
+})
+app.get('/api/admin/plans', async (req, res) =>
+  res.json((await q('select * from admin.plans order by id')).rows)
+)
+function planInput (b) {
+  check(
+    Array.isArray(b.features) &&
+      b.features.every(f => F.includes(f)) &&
+      typeof b.active === 'boolean'
+  )
+  return [
+    text(b.name, 60, true),
+    int(b.price, 0, 1e8),
+    int(b.maxSessions, 1, 10),
+    [...new Set(b.features)],
+    b.active
+  ]
+}
+app.post('/api/admin/plans', async (req, res) =>
+  res.status(201).json(
+    await tx(async c => {
+      const r = await one(
+        'insert into admin.plans(name,price,max_sessions,features,active) values($1,$2,$3,$4,$5) returning id',
+        planInput(req.body),
+        c
+      )
+      await audit(c, req.user.id, 'create_plan', r.id)
+      return r
+    })
+  )
+)
+app.patch('/api/admin/plans/:id', async (req, res) => {
+  await tx(async c => {
+    const r = await c.query(
+      'update admin.plans set name=$1,price=$2,max_sessions=$3,features=$4,active=$5 where id=$6',
+      [...planInput(req.body), id(req.params.id)]
+    )
+    if (!r.rowCount) throw fail(404, 'Không tìm thấy gói')
+    await audit(c, req.user.id, 'update_plan', req.params.id)
+  })
+  res.json({ ok: true })
+})
+app.get('/api/admin/users', async (req, res) => {
+  const page = int(Number(req.query.page || 1), 1, 100000),
+    search =
+      '%' +
+      String(req.query.search || '')
+        .toLowerCase()
+        .slice(0, 100) +
+      '%',
+    w =
+      " where u.role='user' and (lower(u.username) like $1 or lower(u.name) like $1)"
+  const n = await one('select count(*) n from admin.users u' + w, [search])
+  res.json({
+    items: (
+      await q(join + w + ' order by u.id desc limit 20 offset $2', [
+        search,
+        (page - 1) * 20
+      ])
+    ).rows.map(publicUser),
+    total: Number(n.n),
+    page
+  })
+})
+app.post('/api/admin/users', async (req, res) => {
+  const b = req.body,
+    u = normalizeUsername(b.username)
+  check(
+    usernameValid(u) && passwordValid(b.password),
+    'Username hoặc mật khẩu không hợp lệ'
+  )
+  const h = await hashPassword(b.password),
+    p = id(b.planId),
+    days = int(b.trialDays, 0, 365)
+  res.status(201).json(
+    await tx(async c => {
+      check(
+        await one(
+          'select id from admin.plans where id=$1 and active=true',
+          [p],
+          c
+        ),
+        'Gói không hoạt động'
+      )
+      const r = await one(
+        'insert into admin.users(username,name,password_hash,plan_id,expires_at,created_at) values($1,$2,$3,$4,$5,$6) returning id',
+        [u, text(b.name, 100, true), h, p, future(days), stamp()],
+        c
+      )
+      await audit(c, req.user.id, 'create_user', r.id)
+      return r
+    })
+  )
+})
+app.patch('/api/admin/users/:id', async (req, res) => {
+  const uid = id(req.params.id),
+    b = req.body
+  check(typeof b.active === 'boolean')
+  await tx(async c => {
+    const r = await c.query(
+      "update admin.users set name=$1,active=$2 where id=$3 and role='user'",
+      [text(b.name, 100, true), b.active, uid]
+    )
+    if (!r.rowCount) throw fail(404, 'Không tìm thấy tài khoản')
+    if (!b.active)
+      await c.query('delete from admin.sessions where user_id=$1', [uid])
+    await audit(c, req.user.id, 'update_user', uid)
+  })
+  res.json({ ok: true })
+})
+app.post('/api/admin/users/:id/reset', async (req, res) => {
+  const uid = id(req.params.id)
+  check(passwordValid(req.body.password), 'Mật khẩu cần 12 ký tự')
+  const h = await hashPassword(req.body.password)
+  await tx(async c => {
+    const r = await c.query(
+      "update admin.users set password_hash=$1,must_change=true where id=$2 and role='user'",
+      [h, uid]
+    )
+    if (!r.rowCount) throw fail(404, 'Không tìm thấy tài khoản')
+    await c.query('delete from admin.sessions where user_id=$1', [uid])
+    await audit(c, req.user.id, 'reset_password', uid)
+  })
+  res.json({ ok: true })
+})
+app.get('/api/admin/users/:id/sessions', async (req, res) =>
+  res.json(
+    (
+      await q(
+        "select s.id,s.device,s.created_at,s.last_seen,s.expires_at from admin.sessions s join admin.users u on u.id=s.user_id where u.id=$1 and u.role='user' and s.expires_at>$2",
+        [id(req.params.id), stamp()]
+      )
+    ).rows
+  )
+)
+app.delete('/api/admin/users/:id/sessions', async (req, res) => {
+  await tx(async c => {
+    await c.query(
+      "delete from admin.sessions where user_id in (select id from admin.users where id=$1 and role='user')",
+      [id(req.params.id)]
+    )
+    await audit(c, req.user.id, 'revoke_sessions', req.params.id)
+  })
+  res.json({ ok: true })
+})
+app.post('/api/admin/users/:id/renew', async (req, res) => {
+  const uid = id(req.params.id),
+    b = req.body,
+    m = int(b.months, 0, 24),
+    d = int(b.days, 0, 365),
+    amount = int(b.amount),
+    reference = text(b.reference, 100, true)
+  check(m + d > 0, 'Số tháng hoặc ngày phải lớn hơn 0')
+  res.json(
+    await tx(async c => {
+      const u = await one(
+        "select * from admin.users where id=$1 and role='user'" + lock,
+        [uid],
+        c
+      )
+      if (!u) throw fail(404, 'Không tìm thấy tài khoản')
+      const p = await one(
+        'select * from admin.plans where id=$1 and active=true',
+        [id(b.planId)],
+        c
+      )
+      check(p, 'Gói không hoạt động')
+      const base =
+          Date.parse(u.expires_at) > Date.now() ? u.expires_at : stamp(),
+        end = plus(base, m, d)
+      await c.query(
+        'update admin.users set plan_id=$1,expires_at=$2 where id=$3',
+        [p.id, end, uid]
+      )
+      await c.query(
+        'insert into admin.payments(user_id,admin_id,plan_id,plan_name,amount,months,days,previous_expiry,new_expiry,reference,note,paid_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
+        [
+          uid,
+          req.user.id,
+          p.id,
+          p.name,
+          amount,
+          m,
+          d,
+          u.expires_at,
+          end,
+          reference,
+          text(b.note || '', 300),
+          stamp()
+        ]
+      )
+      await audit(c, req.user.id, 'renew', uid)
+      return { expires_at: end }
+    })
+  )
+})
+app.get('/api/admin/payments', async (req, res) =>
+  res.json(
+    (
+      await q(
+        'select p.*,u.username from admin.payments p join admin.users u on u.id=p.user_id order by p.id desc limit 50 offset $1',
+        [(int(Number(req.query.page || 1), 1, 100000) - 1) * 50]
+      )
+    ).rows
+  )
+)
+app.get('/api/admin/config', async (req, res) => {
+  const kinds = ['rates', 'documents', 'links', 'schedule']
+  const items = await Promise.all(
+    kinds.map(async key => {
+      if (isRelationalConfig(key)) {
+        const result = await getConfig(key)
+        return {
+          key,
+          source: result.revision ? 'database' : 'not_configured',
+          count: Object.keys(result.value).length,
+          revision: result.revision,
+          updatedAt: result.updatedAt
+        }
+      }
+      const result = await one(
+        'select value,updated_at from admin.private_config where key=$1',
+        [key]
+      )
+      const value = Array.isArray(result?.value) ? result.value : null
+      return {
+        key,
+        source: value ? 'database' : 'not_configured',
+        count: value ? value.length : 0,
+        updatedAt: result?.updated_at || null
+      }
+    })
+  )
+  res.json({
+    enabled: true,
+    scheduleEnabled: items.some(
+      x => x.key === 'schedule' && x.source === 'database'
+    ),
+    engine: sqlite ? 'sqlite' : 'postgresql',
+    addressConfigured: !!process.env.ADDRESS_API_KEY,
+    items
+  })
+})
+app.get('/api/admin/config/:key', async (req, res) => {
+  const key = req.params.key
+  if (!isRelationalConfig(key))
+    throw fail(404, 'Không tìm thấy cấu hình quan hệ')
+  res.json(await getConfig(key))
+})
+app.put('/api/admin/config/:key', async (req, res) => {
+  const key = req.params.key
+  check(
+    req.body.confirmPermission === true,
+    'Cần xác nhận quyền sử dụng dữ liệu'
+  )
+  if (isRelationalConfig(key)) {
+    const revision = int(req.body.revision, 0, 2147483646)
+    const result = await tx(async c => {
+      const data = await replaceConfig(c, key, req.body.value, revision)
+      await audit(c, req.user.id, 'update_config', key)
+      return data
+    })
+    return res.json({ ok: true, ...result })
+  }
+  let value
+  try {
+    value = validatedConfig(key, req.body.value)
+  } catch (e) {
+    throw fail(400, e.message)
+  }
+  await tx(async c => {
+    await c.query(
+      'insert into admin.private_config(key,value,updated_at) values($1,$2,$3) on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at',
+      [key, JSON.stringify(value), stamp()]
+    )
+    await audit(c, req.user.id, 'update_config', key)
+  })
+  res.json({ ok: true, count: Object.keys(value).length })
+})
+app.get('/api/admin/audit', async (req, res) =>
+  res.json(
+    (
+      await q(
+        'select a.*,u.username from admin.audit a left join admin.users u on u.id=a.actor_id order by a.id desc limit 100'
+      )
+    ).rows
+  )
+)
+app.use('/api', (req, res) =>
+  res.status(404).json({ error: 'API không tồn tại' })
+)
+app.get('/pricing', (req, res) =>
+  res.sendFile(
+    fileURLToPath(
+      new URL('../../frontend/public/pricing.html', import.meta.url)
+    )
+  )
+)
+app.use(
+  express.static(
+    fileURLToPath(new URL('../../frontend/public', import.meta.url)),
+    { dotfiles: 'deny' }
+  )
+)
+app.use((err, req, res, next) => {
+  if (
+    err.code === '23505' ||
+    String(err.message).includes('UNIQUE constraint failed')
+  )
+    return res.status(409).json({ error: 'Tên hoặc mã giao dịch đã tồn tại' })
+  if (err.status && err.status < 600)
+    return res.status(err.status).json({ error: err.message })
+  console.error(
+    'Request failed:',
+    err.code || err.name,
+    process.env.DEBUG_ERRORS === 'true' ? err.message : ''
+  )
+  res.status(500).json({ error: 'Lỗi hệ thống, vui lòng thử lại' })
+})
+if (process.env.AUTO_MIGRATE !== 'false') {
+  await migrate()
+  await migrateLegacyConfig()
+}
+const server = app.listen(port, process.env.HOST || '0.0.0.0', () =>
+  console.log(
+    'HD RATE PRO v3.3 · http://localhost:' +
+      port +
+      ' · ' +
+      (sqlite ? 'SQLite' : 'PostgreSQL')
+  )
+)
+for (const sig of ['SIGINT', 'SIGTERM'])
+  process.on(sig, () =>
+    server.close(async () => {
+      await pool.end()
+      process.exit(0)
+    })
+  )
