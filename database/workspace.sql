@@ -1,0 +1,23 @@
+BEGIN;
+CREATE TABLE IF NOT EXISTS admin.customers(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,name TEXT NOT NULL,phone TEXT NOT NULL DEFAULT '',pos TEXT NOT NULL DEFAULT '',product TEXT NOT NULL,status TEXT NOT NULL,loan BIGINT NOT NULL CHECK(loan>=0),contact_date TEXT NOT NULL,disbursed_date TEXT,contract_code TEXT NOT NULL DEFAULT '',followup_date TEXT,note TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ NOT NULL,updated_at TIMESTAMPTZ NOT NULL);
+CREATE INDEX IF NOT EXISTS customer_owner_idx ON admin.customers(user_id,contact_date);
+CREATE TABLE IF NOT EXISTS admin.targets(user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,month TEXT NOT NULL,mc BIGINT NOT NULL CHECK(mc>=0),dl BIGINT NOT NULL CHECK(dl>=0),PRIMARY KEY(user_id,month));
+CREATE TABLE IF NOT EXISTS admin.quotes(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,customer TEXT NOT NULL,vehicle TEXT NOT NULL,price BIGINT NOT NULL,down BIGINT NOT NULL,package_id TEXT NOT NULL,tenor INTEGER NOT NULL,insured BOOLEAN NOT NULL,monthly BIGINT NOT NULL,total BIGINT NOT NULL,created_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS admin.quote_terms (
+  quote_id BIGINT NOT NULL REFERENCES admin.quotes(id) ON DELETE CASCADE,
+  tenor INTEGER NOT NULL CHECK(tenor BETWEEN 1 AND 120),
+  monthly BIGINT NOT NULL CHECK(monthly>0),
+  total BIGINT NOT NULL CHECK(total=monthly*tenor),
+  PRIMARY KEY(quote_id,tenor)
+);
+ALTER TABLE admin.quote_terms ENABLE ROW LEVEL SECURITY;
+CREATE TABLE IF NOT EXISTS admin.preferences(user_id BIGINT PRIMARY KEY REFERENCES admin.users(id) ON DELETE CASCADE,dark BOOLEAN NOT NULL DEFAULT FALSE,reminders BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS admin.notification_reads(user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,customer_id BIGINT NOT NULL REFERENCES admin.customers(id) ON DELETE CASCADE,followup_date TEXT NOT NULL,PRIMARY KEY(user_id,customer_id,followup_date));
+ALTER TABLE admin.customers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin.targets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin.quotes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin.preferences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin.notification_reads ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON ALL TABLES IN SCHEMA admin FROM PUBLIC;
+-- Do not silently alter feature entitlements of existing plans; grant CRM/targets/quotes in admin UI.
+COMMIT;
