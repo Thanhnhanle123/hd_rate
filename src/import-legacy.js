@@ -22,4 +22,4 @@ const rules=load('documentRules.js','DOCUMENT_RULES');
 function normalize(conditions){return conditions.map(c=>{const mapped={documents:c.documents};if(c.minDP!=null)mapped.minDP=c.minDP;if(c.maxDP!=null){if(Math.abs(c.maxDP%1-.99)<1e-6)mapped.maxDPExclusive=Math.ceil(c.maxDP);else mapped.maxDP=c.maxDP}return mapped})}
 const docs=rules.map(r=>({minFA:r.minFA,maxFA:r.maxFA??null,...(r.conditions?{conditions:normalize(r.conditions)}:{vehicleRules:Object.fromEntries(Object.entries(r.vehicleRules).map(([k,v])=>[k,normalize(v)]))})}));
 for(const [name,data] of [['rates.json',out],['documents.json',docs]])fs.writeFileSync(new URL(name,dest),JSON.stringify(data,null,2),{mode:0o600,flag:'wx'});
-console.log('Nhập xong dữ liệu RIÊNG. Không commit, publish hoặc tải lên nếu chưa được phép. Khi được phép, dùng npm run config:push để nhập dữ liệu vào database.');
+console.log('Nhập xong dữ liệu RIÊNG. Không commit, publish hoặc tải lên nếu chưa được phép. Đặt ENABLE_PRIVATE_DATA=true khi được phép.');

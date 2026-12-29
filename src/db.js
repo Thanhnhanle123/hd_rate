@@ -3,12 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
+import { DEFAULT_BONUS_CONFIG } from './bonus-defaults.js';
 export const sqlite = !process.env.DATABASE_URL;
 const prod=process.env.NODE_ENV==='production';
 if(sqlite && prod && process.env.ALLOW_SQLITE_PRODUCTION!=='true') throw Error('Production cần DATABASE_URL PostgreSQL (hoặc cấu hình SQLite persistent có chủ đích).');
 let db,pgPool;
 if(sqlite){
- const file=path.resolve(process.env.SQLITE_PATH||'./data/HD-rate-pro.sqlite');
+ const file=path.resolve(process.env.SQLITE_PATH||'./data/hd.sqlite');
  fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
  db=new DatabaseSync(file);fs.chmodSync(file,0o600);
  db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
@@ -19,7 +20,7 @@ if(sqlite){
  pgPool=new pg.Pool({connectionString:url.href,ssl:ssl?{rejectUnauthorized:true,...(process.env.DATABASE_CA_BASE64?{ca:Buffer.from(process.env.DATABASE_CA_BASE64,'base64').toString()}: {})}:false,max:10,connectionTimeoutMillis:10000});
  pgPool.on('error',()=>console.error('Database connection interrupted'));
 }
-function normalize(row){const obj={...row};for(const [k,v] of Object.entries(obj)){if(v instanceof Date)obj[k]=v.toISOString();if(sqlite&&['active','must_change','current','subscribed'].includes(k))obj[k]=!!v;if(sqlite&&['features','value'].includes(k)&&typeof v==='string'){try{obj[k]=JSON.parse(v)}catch{}}}return obj;}
+function normalize(row){const obj={...row};for(const [k,v] of Object.entries(obj)){if(v instanceof Date)obj[k]=v.toISOString();if(sqlite&&['active','must_change','current','subscribed','insured','holiday','mc_pr3_na','mc_pr6_na','dl_pr3_na','dl_pr6_na'].includes(k))obj[k]=!!v;if(sqlite&&['features','value'].includes(k)&&typeof v==='string'){try{obj[k]=JSON.parse(v)}catch{}}}return obj;}
 function localQuery(sql,args=[]){
  const bind=[];let query=sql.replace(/\badmin\./g,'').replace(/\$([0-9]+)/g,(_,n)=>{let v=args[Number(n)-1];bind.push(typeof v==='boolean'?Number(v):v instanceof Date?v.toISOString():typeof v==='object'&&v!==null?JSON.stringify(v):v??null);return '?'});
  const st=db.prepare(query);let rows=[],rowCount=0;
@@ -36,7 +37,7 @@ export async function tx(fn){
  const c=await pgPool.connect();try{await c.query('BEGIN');const r=await fn({query:(sql,args=[])=>pgQuery(c,sql,args)});await c.query('COMMIT');return r}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}
 }
 export async function migrate(){
- if(sqlite){db.exec(fs.readFileSync(new URL('../database/sqlite.sql',import.meta.url),'utf8'));db.exec(fs.readFileSync(new URL('../database/config.sql',import.meta.url),'utf8').replace(/\badmin\./g,''));return}
- const c=await pgPool.connect();try{await c.query('SELECT pg_advisory_lock(41002000)');await c.query(fs.readFileSync(new URL('../database/schema.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/workspace.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/config.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/config-security.sql',import.meta.url),'utf8'))}catch(e){await c.query('ROLLBACK').catch(()=>{});throw e}finally{await c.query('SELECT pg_advisory_unlock(41002000)').catch(()=>{});c.release()}
+ if(sqlite){db.exec(fs.readFileSync(new URL('../database/sqlite.sql',import.meta.url),'utf8'));db.exec(fs.readFileSync(new URL('../database/config.sql',import.meta.url),'utf8').replace(/\badmin\./g,''));db.exec(fs.readFileSync(new URL('../database/bonus-sqlite.sql',import.meta.url),'utf8'));const ensureColumn=(table,name,definition)=>{const cols=db.prepare(`PRAGMA table_info(${table})`).all().map(x=>x.name);if(!cols.includes(name))db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)};for(const [name,def] of [['bonus_group',"TEXT NOT NULL DEFAULT ''"],['tenor','INTEGER'],['insured','INTEGER NOT NULL DEFAULT 0'],['holiday','INTEGER NOT NULL DEFAULT 0']])ensureColumn('customers',name,def);for(const [name,def] of [['mc_pr3','REAL NOT NULL DEFAULT 95'],['mc_pr6','REAL NOT NULL DEFAULT 95'],['mc_pr3_na','INTEGER NOT NULL DEFAULT 0'],['mc_pr6_na','INTEGER NOT NULL DEFAULT 0'],['dl_pr3','REAL NOT NULL DEFAULT 95'],['dl_pr6','REAL NOT NULL DEFAULT 95'],['dl_pr3_na','INTEGER NOT NULL DEFAULT 0'],['dl_pr6_na','INTEGER NOT NULL DEFAULT 0'],['main_industry_percent','REAL NOT NULL DEFAULT 100'],['total_percent','REAL NOT NULL DEFAULT 100']])ensureColumn('targets',name,def);for(const scheme of ['MC','DL']){const config=DEFAULT_BONUS_CONFIG[scheme];await q('INSERT OR IGNORE INTO bonus_schemes(scheme_code,version,name,effective_from,active,config) VALUES(?,1,?,?,1,?)',[scheme,config.name,config.effectiveFrom,JSON.stringify(config)])}return}
+ const c=await pgPool.connect();try{await c.query('SELECT pg_advisory_lock(41002000)');await c.query(fs.readFileSync(new URL('../database/schema.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/workspace.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/config.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/config-security.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/bonus.sql',import.meta.url),'utf8'));for(const scheme of ['MC','DL']){const config=DEFAULT_BONUS_CONFIG[scheme];await c.query('INSERT INTO admin.bonus_schemes(scheme_code,version,name,effective_from,active,config) VALUES($1,1,$2,$3,true,$4::jsonb) ON CONFLICT(scheme_code,version) DO NOTHING',[scheme,config.name,config.effectiveFrom,JSON.stringify(config)])}}catch(e){await c.query('ROLLBACK').catch(()=>{});throw e}finally{await c.query('SELECT pg_advisory_unlock(41002000)').catch(()=>{});c.release()}
 }
 export const pool={end:async()=>{if(sqlite)db.close();else await pgPool.end()}};

@@ -1,6 +1,6 @@
 {
-  "name": "HD-rate-pro",
-  "version": "3.1.0",
+  "name": "hd-rate-pro",
+  "version": "3.3.1",
   "private": true,
   "type": "module",
   "engines": {
