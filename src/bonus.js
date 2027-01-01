@@ -26,6 +26,16 @@ const targetBonus = (target, actual, rules) => {
   const multiplier = achievedIndex < 0 ? 0 : rules.achievementMultipliers[achievedIndex];
   return { targetAmount: target, actualAmount: actual, achievementPercent: round(pct * 100) / 100, baseReward: base, multiplier, reward: round(base * multiplier) };
 };
+export function targetAchievementPercentages(targets, actualByProduct) {
+  const mcTarget = Number(targets.mc) || 0;
+  const totalTarget = mcTarget + (Number(targets.dl) || 0);
+  const mcSales = Number(actualByProduct.MC) || 0;
+  const totalSales = mcSales + (Number(actualByProduct.DL) || 0);
+  return {
+    mainIndustryPercent: mcTarget > 0 ? mcSales / mcTarget * 100 : 0,
+    totalPercent: totalTarget > 0 ? totalSales / totalTarget * 100 : 0
+  };
+}
 function validateContracts(contracts, scheme) {
   if (!Array.isArray(contracts) || contracts.length < 1 || contracts.length > 500) fail('Cần nhập từ 1 đến 500 hợp đồng');
   return contracts.map((c, i) => {
@@ -95,8 +105,8 @@ function calculateDL(input, config) {
   const target = targetBonus(finite(input.targetAmount, 'Chỉ tiêu DL', 0, 1000000), finite(input.actualAmount, 'Doanh số thực đạt DL', 0, 1000000), config.target);
   const A = round(rawSales * prCoefficient);
   const B = target.reward;
-  const mainPercent = finite(input.mainIndustryPercent, '% target ngành hàng chính', 0, 1000);
-  const totalPercent = finite(input.totalPercent, '% target tổng', 0, 1000);
+  const mainPercent = finite(input.mainIndustryPercent, '% target ngành hàng chính');
+  const totalPercent = finite(input.totalPercent, '% target tổng');
   const industryRow = floorIndex(mainPercent, config.industry.mainThresholds) + 1;
   const industryCol = floorIndex(totalPercent, config.industry.totalThresholds) + 1;
   const industryCoefficient = config.industry.values[industryRow][industryCol];

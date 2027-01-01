@@ -1,6 +1,10 @@
 import express from 'express'
 import { fileURLToPath } from 'node:url'
-import { calculateBonus, validateBonusConfig } from './bonus.js'
+import {
+  calculateBonus,
+  targetAchievementPercentages,
+  validateBonusConfig
+} from './bonus.js'
 import {
   getConfig,
   isRelationalConfig,
@@ -689,27 +693,22 @@ app.get('/api/dashboard', feature('crm'), async (req, res) => {
     due: Number(due.n)
   })
 })
-app.get('/api/targets/:month', feature('targets'), async (req, res) =>
-  res.json(
-    (await one('select * from admin.targets where user_id=$1 and month=$2', [
-      req.user.id,
-      month(req.params.month)
-    ])) || {
-      mc: 0,
-      dl: 0,
-      mc_pr3: 95,
-      mc_pr6: 95,
-      mc_pr3_na: false,
-      mc_pr6_na: false,
-      dl_pr3: 95,
-      dl_pr6: 95,
-      dl_pr3_na: false,
-      dl_pr6_na: false,
-      main_industry_percent: 100,
-      total_percent: 100
-    }
+app.get('/api/targets/:month', feature('targets'), async (req, res) => {
+  const summary = await bonusPeriodData(
+    req.user.id,
+    month(req.params.month),
+    'DL'
   )
-)
+  const percentages = targetAchievementPercentages(
+    summary.targets,
+    summary.actualByProduct
+  )
+  res.json({
+    ...summary.targets,
+    main_industry_percent: percentages.mainIndustryPercent,
+    total_percent: percentages.totalPercent
+  })
+})
 app.put('/api/targets/:month', feature('targets'), async (req, res) => {
   const b = req.body,
     decimal = (v, label) => {
@@ -718,7 +717,7 @@ app.put('/api/targets/:month', feature('targets'), async (req, res) => {
       return n
     }
   await q(
-    'insert into admin.targets(user_id,month,mc,dl,mc_pr3,mc_pr6,mc_pr3_na,mc_pr6_na,dl_pr3,dl_pr6,dl_pr3_na,dl_pr6_na,main_industry_percent,total_percent) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict(user_id,month) do update set mc=excluded.mc,dl=excluded.dl,mc_pr3=excluded.mc_pr3,mc_pr6=excluded.mc_pr6,mc_pr3_na=excluded.mc_pr3_na,mc_pr6_na=excluded.mc_pr6_na,dl_pr3=excluded.dl_pr3,dl_pr6=excluded.dl_pr6,dl_pr3_na=excluded.dl_pr3_na,dl_pr6_na=excluded.dl_pr6_na,main_industry_percent=excluded.main_industry_percent,total_percent=excluded.total_percent',
+    'insert into admin.targets(user_id,month,mc,dl,mc_pr3,mc_pr6,mc_pr3_na,mc_pr6_na,dl_pr3,dl_pr6,dl_pr3_na,dl_pr6_na) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict(user_id,month) do update set mc=excluded.mc,dl=excluded.dl,mc_pr3=excluded.mc_pr3,mc_pr6=excluded.mc_pr6,mc_pr3_na=excluded.mc_pr3_na,mc_pr6_na=excluded.mc_pr6_na,dl_pr3=excluded.dl_pr3,dl_pr6=excluded.dl_pr6,dl_pr3_na=excluded.dl_pr3_na,dl_pr6_na=excluded.dl_pr6_na',
     [
       req.user.id,
       month(req.params.month),
@@ -731,9 +730,7 @@ app.put('/api/targets/:month', feature('targets'), async (req, res) => {
       decimal(b.dl_pr3 ?? 95, 'DL PR3'),
       decimal(b.dl_pr6 ?? 95, 'DL PR6'),
       !!b.dl_pr3_na,
-      !!b.dl_pr6_na,
-      decimal(b.main_industry_percent ?? 100, 'Target ngành hàng chính'),
-      decimal(b.total_percent ?? 100, 'Target tổng')
+      !!b.dl_pr6_na
     ]
   )
   res.json({ ok: true })
@@ -754,9 +751,7 @@ async function bonusPeriodData (userId, period, scheme) {
     dl_pr3: 95,
     dl_pr6: 95,
     dl_pr3_na: false,
-    dl_pr6_na: false,
-    main_industry_percent: 100,
-    total_percent: 100
+    dl_pr6_na: false
   }
   const sales = (
     await q(
@@ -772,6 +767,7 @@ async function bonusPeriodData (userId, period, scheme) {
     scheme === 'MC'
       ? actualByProduct.MC + actualByProduct.DL
       : actualByProduct.DL
+  const percentages = targetAchievementPercentages(targets, actualByProduct)
   const target =
     scheme === 'MC'
       ? Number(targets.mc || 0) + Number(targets.dl || 0)
@@ -779,6 +775,7 @@ async function bonusPeriodData (userId, period, scheme) {
   return {
     targets,
     actualByProduct,
+    ...percentages,
     targetAmount: target / 1000000,
     actualAmount: actual / 1000000
   }
@@ -813,8 +810,8 @@ app.get('/api/bonus/contracts', feature('bonus'), async (req, res) => {
             pr6: Number(summary.targets.dl_pr6),
             pr3NA: !!summary.targets.dl_pr3_na,
             pr6NA: !!summary.targets.dl_pr6_na,
-            mainIndustryPercent: Number(summary.targets.main_industry_percent),
-            totalPercent: Number(summary.targets.total_percent)
+            mainIndustryPercent: summary.mainIndustryPercent,
+            totalPercent: summary.totalPercent
           },
     items: rows.map(r => ({
       ...r,
@@ -897,8 +894,8 @@ app.post('/api/bonus/calculate', feature('bonus'), async (req, res) => {
       input.pr6 = Number(t.dl_pr6)
       input.pr3NA = !!t.dl_pr3_na
       input.pr6NA = !!t.dl_pr6_na
-      input.mainIndustryPercent = Number(t.main_industry_percent)
-      input.totalPercent = Number(t.total_percent)
+      input.mainIndustryPercent = summary.mainIndustryPercent
+      input.totalPercent = summary.totalPercent
     }
   }
   const config = parseStoredJson(policy.config)
