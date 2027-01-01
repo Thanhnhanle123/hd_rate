@@ -17,7 +17,9 @@ import {
   ageMonths,
   calculate,
   documents,
+  installmentSuggestions,
   packageAvailable,
+  packageSupportsInsurance,
   packages
 } from './finance.js'
 import {
@@ -488,13 +490,20 @@ app.get('/api/finance/packages', feature('finance'), async (req, res) =>
       .map(([id, p]) => ({
         id,
         label: p.label,
-        insured: p.entries.some(e => e.coef != null)
+        insured: packageSupportsInsurance(p)
       }))
   )
 )
 app.post('/api/finance/calculate', feature('finance'), async (req, res) => {
   try {
     res.json(calculate(req.body, await getPackages()))
+  } catch (e) {
+    throw fail(400, e.message)
+  }
+})
+app.post('/api/finance/suggestions', feature('finance'), async (req, res) => {
+  try {
+    res.json(installmentSuggestions(req.body, await getPackages()))
   } catch (e) {
     throw fail(400, e.message)
   }

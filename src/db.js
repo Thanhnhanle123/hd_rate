@@ -36,8 +36,28 @@ export async function tx(fn){
  if(sqlite)return serial(async()=>{db.exec('BEGIN IMMEDIATE');try{const r=await fn({query:async(sql,args)=>localQuery(sql,args)});db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}});
  const c=await pgPool.connect();try{await c.query('BEGIN');const r=await fn({query:(sql,args=[])=>pgQuery(c,sql,args)});await c.query('COMMIT');return r}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}
 }
-export async function migrate(){
+async function migrateBase(){
  if(sqlite){db.exec(fs.readFileSync(new URL('../database/sqlite.sql',import.meta.url),'utf8'));db.exec(fs.readFileSync(new URL('../database/config.sql',import.meta.url),'utf8').replace(/\badmin\./g,''));db.exec(fs.readFileSync(new URL('../database/bonus-sqlite.sql',import.meta.url),'utf8'));const ensureColumn=(table,name,definition)=>{const cols=db.prepare(`PRAGMA table_info(${table})`).all().map(x=>x.name);if(!cols.includes(name))db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)};for(const [name,def] of [['valid_from','DATE'],['valid_to','DATE']])ensureColumn('rate_packages',name,def);for(const [name,def] of [['bonus_group',"TEXT NOT NULL DEFAULT ''"],['tenor','INTEGER'],['insured','INTEGER NOT NULL DEFAULT 0'],['holiday','INTEGER NOT NULL DEFAULT 0']])ensureColumn('customers',name,def);for(const [name,def] of [['mc_pr3','REAL NOT NULL DEFAULT 95'],['mc_pr6','REAL NOT NULL DEFAULT 95'],['mc_pr3_na','INTEGER NOT NULL DEFAULT 0'],['mc_pr6_na','INTEGER NOT NULL DEFAULT 0'],['dl_pr3','REAL NOT NULL DEFAULT 95'],['dl_pr6','REAL NOT NULL DEFAULT 95'],['dl_pr3_na','INTEGER NOT NULL DEFAULT 0'],['dl_pr6_na','INTEGER NOT NULL DEFAULT 0'],['main_industry_percent','REAL NOT NULL DEFAULT 100'],['total_percent','REAL NOT NULL DEFAULT 100']])ensureColumn('targets',name,def);for(const scheme of ['MC','DL']){const config=DEFAULT_BONUS_CONFIG[scheme];await q('INSERT OR IGNORE INTO bonus_schemes(scheme_code,version,name,effective_from,active,config) VALUES($1,1,$2,$3,1,$4)',[scheme,config.name,config.effectiveFrom,JSON.stringify(config)])}return}
  const c=await pgPool.connect();try{await c.query('SELECT pg_advisory_lock(41002000)');await c.query(fs.readFileSync(new URL('../database/schema.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/workspace.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/config.sql',import.meta.url),'utf8'));await c.query('ALTER TABLE admin.rate_packages ADD COLUMN IF NOT EXISTS valid_from DATE, ADD COLUMN IF NOT EXISTS valid_to DATE');await c.query(fs.readFileSync(new URL('../database/config-security.sql',import.meta.url),'utf8'));await c.query(fs.readFileSync(new URL('../database/bonus.sql',import.meta.url),'utf8'));for(const scheme of ['MC','DL']){const config=DEFAULT_BONUS_CONFIG[scheme];await c.query('INSERT INTO admin.bonus_schemes(scheme_code,version,name,effective_from,active,config) VALUES($1,1,$2,$3,true,$4::jsonb) ON CONFLICT(scheme_code,version) DO NOTHING',[scheme,config.name,config.effectiveFrom,JSON.stringify(config)])}}catch(e){await c.query('ROLLBACK').catch(()=>{});throw e}finally{await c.query('SELECT pg_advisory_unlock(41002000)').catch(()=>{});c.release()}
+}
+export async function migrate(){
+ await migrateBase();
+ if(sqlite){
+  const columns=db.prepare('PRAGMA table_info(rate_packages)').all().map(x=>x.name);
+  if(!columns.includes('insurance_allowed')){
+   db.exec('ALTER TABLE rate_packages ADD COLUMN insurance_allowed INTEGER NOT NULL DEFAULT 0');
+   db.exec('UPDATE rate_packages SET insurance_allowed=1 WHERE EXISTS (SELECT 1 FROM rate_terms WHERE rate_terms.package_code=rate_packages.code AND rate_terms.coefficient IS NOT NULL)');
+  }
+  return;
+ }
+ await q(`DO $migration$
+ BEGIN
+  PERFORM pg_advisory_xact_lock(41002000);
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='admin' AND table_name='rate_packages' AND column_name='insurance_allowed') THEN
+   ALTER TABLE admin.rate_packages ADD COLUMN insurance_allowed BOOLEAN NOT NULL DEFAULT FALSE;
+   UPDATE admin.rate_packages SET insurance_allowed=TRUE WHERE EXISTS (SELECT 1 FROM admin.rate_terms WHERE admin.rate_terms.package_code=admin.rate_packages.code AND admin.rate_terms.coefficient IS NOT NULL);
+  END IF;
+ END
+ $migration$`);
 }
 export const pool={end:async()=>{if(sqlite)db.close();else await pgPool.end()}};

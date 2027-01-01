@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS admin.rate_packages (
   label VARCHAR(150) NOT NULL,
   monthly_rate NUMERIC NOT NULL CHECK(monthly_rate BETWEEN 0 AND 20),
   monthly_fee INTEGER NOT NULL CHECK(monthly_fee BETWEEN 0 AND 1000000),
+  insurance_allowed BOOLEAN NOT NULL DEFAULT FALSE,
   valid_from DATE,
   valid_to DATE,
   sort_order INTEGER NOT NULL CHECK(sort_order>=0)

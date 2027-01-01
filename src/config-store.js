@@ -18,7 +18,7 @@ async function readValue(c,key){
  if(key==='rates'){
   const packages=(await c.query('select * from admin.rate_packages order by sort_order,code')).rows;
   const terms=(await c.query('select * from admin.rate_terms order by package_code,sort_order')).rows;
-  const out=Object.create(null);for(const p of packages)out[p.code]={label:p.label,rate:Number(p.monthly_rate),fee:Number(p.monthly_fee),...(p.valid_from!=null?{validFrom:String(p.valid_from).slice(0,10)}:{}),...(p.valid_to!=null?{validTo:String(p.valid_to).slice(0,10)}:{}),entries:[]};
+  const out=Object.create(null);for(const p of packages)out[p.code]={label:p.label,rate:Number(p.monthly_rate),fee:Number(p.monthly_fee),insuranceAllowed:!!p.insurance_allowed,...(p.valid_from!=null?{validFrom:String(p.valid_from).slice(0,10)}:{}),...(p.valid_to!=null?{validTo:String(p.valid_to).slice(0,10)}:{}),entries:[]};
   for(const t of terms){if(out[t.package_code])out[t.package_code].entries.push({tenor:Number(t.tenor),...pick(t,[['coefficient','coef'],['min_percent','minPercent'],['max_percent','maxPercent'],['min_loan','minLoan'],['max_loan','maxLoan']])})}
   return out;
  }
@@ -54,7 +54,7 @@ export async function replaceConfig(c,key,raw,expectedRevision){
   await c.query('delete from admin.rate_packages'); // cascade terms
   let i=0;
   for(const [code,p] of Object.entries(value)){
-   await c.query('insert into admin.rate_packages(code,label,monthly_rate,monthly_fee,valid_from,valid_to,sort_order) values($1,$2,$3,$4,$5,$6,$7)',[code,p.label,p.rate,p.fee,p.validFrom??null,p.validTo??null,i++]);
+   await c.query('insert into admin.rate_packages(code,label,monthly_rate,monthly_fee,insurance_allowed,valid_from,valid_to,sort_order) values($1,$2,$3,$4,$5,$6,$7,$8)',[code,p.label,p.rate,p.fee,p.insuranceAllowed,p.validFrom??null,p.validTo??null,i++]);
    for(const [j,t] of p.entries.entries())await c.query('insert into admin.rate_terms(package_code,sort_order,tenor,coefficient,min_percent,max_percent,min_loan,max_loan) values($1,$2,$3,$4,$5,$6,$7,$8)',[code,j,t.tenor,t.coef??null,t.minPercent??null,t.maxPercent??null,t.minLoan??null,t.maxLoan??null]);
   }
  }else if(key==='documents'){

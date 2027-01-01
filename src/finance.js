@@ -18,12 +18,16 @@ export function packageAvailable(p,now=new Date()){
  const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Ho_Chi_Minh',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
  return (!p.validFrom||String(p.validFrom).slice(0,10)<=today)&&(!p.validTo||String(p.validTo).slice(0,10)>=today);
 }
+export function packageSupportsInsurance(p){
+ return p.insuranceAllowed??p.entries.some(e=>e.coef!=null);
+}
 export function calculate(input,config=packages(),now=new Date()){
  const {price,down,packageId,dob,insured=false}=input;
  if(!Number.isSafeInteger(price)||!Number.isSafeInteger(down)||price<=0||price>1e9||down<0||down>=price||typeof insured!=='boolean')throw Error('Giá xe hoặc trả trước không hợp lệ');
  if(typeof packageId!=='string'||!Object.hasOwn(config,packageId))throw Error('Gói lãi suất không khả dụng');
  const p=config[packageId];
  if(!packageAvailable(p,now))throw Error('Chương trình lãi suất chưa hoặc không còn hiệu lực');
+ if(insured&&!packageSupportsInsurance(p))throw Error('Gói lãi suất không hỗ trợ bảo hiểm khoản vay');
  const loan=price-down,dp=down/price*100,age=ageMonths(dob,now),rows=[];
  for(const e of p.entries){
   if(age!==null&&(age<216||age+e.tenor>840))continue;
@@ -34,6 +38,16 @@ export function calculate(input,config=packages(),now=new Date()){
   rows.push({tenor:e.tenor,monthly,total:monthly*e.tenor,extra:monthly*e.tenor-loan});
  }
  return {price,down,loan,dp,age,rate:p.rate,label:p.label,demo:packageId==='demo',rows:rows.sort((a,b)=>a.tenor-b.tenor)};
+}
+export function installmentSuggestions(input,config=packages(),now=new Date()){
+ const {price}=input;
+ if(!Number.isSafeInteger(price)||price<=0||price>1e9)throw Error('Giá xe không hợp lệ');
+ return Array.from({length:17},(_,i)=>i*5).map(percent=>{
+  const maxDown=Math.floor((price-1)/1000)*1000;
+  const down=Math.min(Math.round(price*percent/100/1000)*1000,maxDown);
+  const result=calculate({...input,down},config,now);
+  return {percent,down,loan:result.loan,rows:result.rows};
+ });
 }
 export function documents(loan,dp,vehicleType,rules=null){
  if(!Number.isSafeInteger(loan)||loan<=0||!Number.isFinite(dp)||dp<0||dp>100||!['normal','low_risk'].includes(vehicleType))throw Error('Thông tin chứng từ không hợp lệ');
