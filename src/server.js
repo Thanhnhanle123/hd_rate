@@ -409,6 +409,63 @@ app.patch('/api/profile', async (req, res) => {
   ])
   res.json({ ok: true })
 })
+app.patch('/api/profile/username', async (req, res) => {
+  const username = normalizeUsername(req.body.username),
+    currentUsername = req.user.username
+  check(usernameValid(username), 'Username cần 3–40 ký tự hợp lệ')
+  check(username !== currentUsername, 'Username mới phải khác username hiện tại')
+  check(
+    await verifyPassword(req.body.currentPassword, req.user.password_hash),
+    'Mật khẩu hiện tại không đúng'
+  )
+  try {
+    await tx(async c => {
+      const existing = await one(
+        'select id from admin.users where username=$1',
+        [username],
+        c
+      )
+      if (existing) throw fail(409, 'Username đã được sử dụng')
+      const updated = await c.query(
+        'update admin.users set username=$1 where id=$2 and username=$3',
+        [username, req.user.id, currentUsername]
+      )
+      if (!updated.rowCount)
+        throw fail(409, 'Tài khoản đã thay đổi, vui lòng tải lại')
+      const schedule = await one(
+        'select value from admin.private_config where key=$1',
+        ['schedule'],
+        c
+      )
+      if (Array.isArray(schedule?.value)) {
+        let changed = false
+        const rows = schedule.value.map(row => {
+          if (row.username !== currentUsername) return row
+          changed = true
+          return { ...row, username }
+        })
+        if (changed)
+          await c.query(
+            'update admin.private_config set value=$1,updated_at=$2 where key=$3',
+            [JSON.stringify(rows), stamp(), 'schedule']
+          )
+      }
+      await c.query(
+        'delete from admin.sessions where user_id=$1 and token_hash<>$2',
+        [req.user.id, req.tokenHash]
+      )
+      await audit(c, req.user.id, 'change_username', username)
+    })
+  } catch (e) {
+    if (
+      e.code === '23505' ||
+      String(e.message).includes('UNIQUE constraint failed')
+    )
+      throw fail(409, 'Username đã được sử dụng')
+    throw e
+  }
+  res.json({ username })
+})
 app.get('/api/plans', async (req, res) =>
   res.json(
     (await q('select * from admin.plans where active=true order by price')).rows
@@ -562,6 +619,8 @@ function customerInput (b) {
       b.tenor === '' || b.tenor == null ? null : int(Number(b.tenor), 1, 120),
     insured = Boolean(b.insured),
     holiday = b.product === 'MC' && Boolean(b.holiday)
+  if (b.status === 'Đã giải ngân' && ['MC', 'DL'].includes(b.product))
+    check(group && tenor !== null, 'Hợp đồng đã giải ngân cần có nhóm thưởng và kỳ hạn')
   if (group)
     check(
       (b.product === 'MC'
@@ -1163,8 +1222,9 @@ app.put('/api/admin/bonus/config/:scheme', async (req, res) => {
         scheme
       ]
     )
+    const configValue = sqlite ? '$5' : '$5::jsonb'
     const row = await one(
-      'insert into admin.bonus_schemes(scheme_code,version,name,effective_from,active,config,created_by,created_at) values($1,$2,$3,$4,true,$5::jsonb,$6,$7) returning scheme_code,version,name,effective_from,active',
+      `insert into admin.bonus_schemes(scheme_code,version,name,effective_from,active,config,created_by,created_at) values($1,$2,$3,$4,true,${configValue},$6,$7) returning scheme_code,version,name,effective_from,active`,
       [
         scheme,
         next,
