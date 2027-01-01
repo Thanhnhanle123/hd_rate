@@ -1,5 +1,6 @@
 import express from 'express'
 import { fileURLToPath } from 'node:url'
+import webPush from 'web-push'
 import {
   calculateBonus,
   targetAchievementPercentages,
@@ -62,6 +63,17 @@ const fail = (status, message) => Object.assign(Error(message), { status })
 const check = (ok, msg = 'Dữ liệu không hợp lệ') => {
   if (!ok) throw fail(400, msg)
 }
+const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || '',
+  vapidPrivateKey = process.env.VAPID_PRIVATE_KEY || '',
+  vapidSubject = process.env.VAPID_SUBJECT || '',
+  pushConfigured = !!(vapidPublicKey && vapidPrivateKey && vapidSubject)
+if (
+  [vapidPublicKey, vapidPrivateKey, vapidSubject].some(Boolean) &&
+  !pushConfigured
+)
+  throw Error('VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY và VAPID_SUBJECT cần cấu hình cùng nhau')
+if (pushConfigured)
+  webPush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey)
 const text = (s, max = 100, required = false) => {
   check(
     typeof s === 'string' && s.length <= max && (!required || s.trim()),
@@ -152,6 +164,115 @@ const publicUser = u => ({
 })
 const one = async (sql, args = [], c = { query: q }) =>
   (await c.query(sql, args)).rows[0]
+async function sendPush (userId, subscriptionId, endpoint, keys, payload) {
+  try {
+    await webPush.sendNotification(
+      { endpoint, keys },
+      JSON.stringify(payload),
+      { TTL: 3600 }
+    )
+  } catch (error) {
+    const statusCode = Number(error.statusCode || 0)
+    if (statusCode === 404 || statusCode === 410) {
+      await q('delete from admin.push_subscriptions where id=$1', [
+        subscriptionId
+      ])
+      return
+    }
+    console.error('Push delivery failed', {
+      userId,
+      subscriptionId,
+      statusCode: statusCode || null
+    })
+  }
+}
+async function notifyUser (
+  userId,
+  { kind, title, body, dedupeKey, url = '/#notifications' }
+) {
+  try {
+    const event = await one(
+      'insert into admin.notification_events(user_id,kind,title,body,url,dedupe_key,created_at) values($1,$2,$3,$4,$5,$6,$7) on conflict(user_id,dedupe_key) do nothing returning id',
+      [userId, kind, title, body, url, dedupeKey, stamp()]
+    )
+    if (!event || !pushConfigured) return
+    const subscriptions = (
+      await q(
+        'select id,endpoint,p256dh,auth from admin.push_subscriptions where user_id=$1',
+        [userId]
+      )
+    ).rows
+    void Promise.all(
+      subscriptions.map(subscription =>
+        sendPush(
+          userId,
+          subscription.id,
+          subscription.endpoint,
+          { p256dh: subscription.p256dh, auth: subscription.auth },
+          { title, body, url }
+        )
+      )
+    ).catch(error =>
+      console.error('Push dispatch failed', {
+        userId,
+        kind,
+        error: error.message
+      })
+    )
+  } catch (error) {
+    console.error('Unable to publish notification', {
+      userId,
+      kind,
+      error: error.message
+    })
+  }
+}
+async function publishDueFollowups () {
+  const currentDate = today(),
+    previousDate = new Date(Date.now() + 7 * 3600000 - 86400000)
+      .toISOString()
+      .slice(0, 10),
+    due = (
+      await q(
+        "select c.id,c.user_id,c.followup_date from admin.customers c left join admin.preferences p on p.user_id=c.user_id left join admin.notification_reads r on r.user_id=c.user_id and r.customer_id=c.id and r.followup_date=c.followup_date where c.followup_date between $1 and $2 and c.status not in ('Đã giải ngân','Không duyệt') and coalesce(p.reminders,true)=true and r.customer_id is null order by c.followup_date,c.id limit 100",
+        [previousDate, currentDate]
+      )
+    ).rows
+  for (const item of due)
+    await notifyUser(item.user_id, {
+      kind: 'followup_due',
+      title: 'Lịch chăm sóc khách hàng đến hạn',
+      body: 'Bạn có một lịch chăm sóc khách hàng cần xử lý.',
+      dedupeKey: 'followup:' + item.id + ':' + item.followup_date
+    })
+}
+function pushEndpoint (value) {
+  const endpoint = text(value, 2048, true)
+  let url
+  try {
+    url = new URL(endpoint)
+  } catch {
+    throw fail(400, 'Địa chỉ push không hợp lệ')
+  }
+  const host = url.hostname.toLowerCase(),
+    supported =
+      host === 'fcm.googleapis.com' ||
+      host === 'push.services.mozilla.com' ||
+      host.endsWith('.push.services.mozilla.com') ||
+      host === 'push.apple.com' ||
+      host.endsWith('.push.apple.com') ||
+      host === 'notify.windows.com' ||
+      host.endsWith('.notify.windows.com')
+  check(
+    url.protocol === 'https:' &&
+      (!url.port || url.port === '443') &&
+      !url.username &&
+      !url.password &&
+      supported,
+    'Nhà cung cấp push không được hỗ trợ'
+  )
+  return url.href
+}
 const audit = (c, actor, action, target = '') =>
   c.query(
     'insert into admin.audit(actor_id,action,target,created_at) values($1,$2,$3,$4)',
@@ -693,14 +814,18 @@ app.get('/api/customers', feature('crm'), async (req, res) => {
 })
 app.post('/api/customers', feature('crm'), async (req, res) => {
   const a = customerInput(req.body)
-  res
-    .status(201)
-    .json(
-      await one(
-        'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning id',
-        [req.user.id, ...a, stamp(), stamp()]
-      )
-    )
+  const customer = await one(
+    'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning id',
+    [req.user.id, ...a, stamp(), stamp()]
+  )
+  await notifyUser(req.user.id, {
+    kind: 'customer_created',
+    title: 'Khách hàng mới',
+    body: 'Một khách hàng mới đã được thêm vào hồ sơ.',
+    dedupeKey: 'customer-created:' + customer.id,
+    url: '/#customers'
+  })
+  res.status(201).json(customer)
 })
 app.get('/api/customers/:id', feature('crm'), async (req, res) => {
   const r = await one(
@@ -712,11 +837,26 @@ app.get('/api/customers/:id', feature('crm'), async (req, res) => {
 })
 app.patch('/api/customers/:id', feature('crm'), async (req, res) => {
   const a = customerInput(req.body),
-    r = await q(
+    customerId = id(req.params.id),
+    previous = await one(
+      'select status from admin.customers where id=$1 and user_id=$2',
+      [customerId, req.user.id]
+    )
+  if (!previous) throw fail(404, 'Không tìm thấy khách hàng')
+    const updatedAt = stamp()
+  const r = await q(
       'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,bonus_group=$12,tenor=$13,insured=$14,holiday=$15,updated_at=$16 where id=$17 and user_id=$18',
-      [...a, stamp(), id(req.params.id), req.user.id]
+      [...a, updatedAt, customerId, req.user.id]
     )
   if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
+  if (previous.status !== a[4])
+    await notifyUser(req.user.id, {
+      kind: 'customer_status_changed',
+      title: 'Cập nhật trạng thái khách hàng',
+      body: 'Trạng thái hồ sơ đã đổi thành: ' + a[4] + '.',
+      dedupeKey: 'customer-status:' + customerId + ':' + token(),
+      url: '/#customers'
+    })
   res.json({ ok: true })
 })
 app.delete('/api/customers/:id', feature('crm'), async (req, res) => {
@@ -1149,20 +1289,83 @@ app.delete('/api/quotes/:id', feature('quotations'), async (req, res) => {
   if (!r.rowCount) throw fail(404, 'Không tìm thấy báo giá')
   res.json({ ok: true })
 })
-app.get('/api/notifications', feature('crm'), async (req, res) =>
-  res.json(
-    (
-      await q(
-        "select c.id,c.name,c.followup_date,c.status,c.note,(n.customer_id is not null) as read from admin.customers c left join admin.notification_reads n on n.customer_id=c.id and n.user_id=c.user_id and n.followup_date=c.followup_date where c.user_id=$1 and c.followup_date<=$2 and c.status not in ('Đã giải ngân','Không duyệt') order by c.followup_date limit 100",
-        [req.user.id, today()]
-      )
-    ).rows
-  )
+app.get('/api/notifications/push-config', feature('crm'), (req, res) =>
+  res.json({
+    enabled: pushConfigured,
+    publicKey: pushConfigured ? vapidPublicKey : null
+  })
 )
+app.post(
+  '/api/notifications/push-subscriptions',
+  feature('crm'),
+  async (req, res) => {
+    if (!pushConfigured)
+      throw fail(503, 'Thông báo push chưa được cấu hình trên máy chủ')
+    const subscription = req.body?.subscription,
+      endpoint = pushEndpoint(subscription?.endpoint),
+      p256dh = text(subscription?.keys?.p256dh, 256, true),
+      auth = text(subscription?.keys?.auth, 256, true)
+    check(
+      /^[A-Za-z0-9_-]+$/.test(p256dh) &&
+        /^[A-Za-z0-9_-]+$/.test(auth),
+      'Khóa push không hợp lệ'
+    )
+    const now = stamp()
+    await q(
+      'insert into admin.push_subscriptions(user_id,endpoint,p256dh,auth,created_at,updated_at) values($1,$2,$3,$4,$5,$5) on conflict(endpoint) do update set user_id=excluded.user_id,p256dh=excluded.p256dh,auth=excluded.auth,updated_at=excluded.updated_at',
+      [req.user.id, endpoint, p256dh, auth, now]
+    )
+    res.status(201).json({ ok: true })
+  }
+)
+app.delete(
+  '/api/notifications/push-subscriptions',
+  feature('crm'),
+  async (req, res) => {
+    const endpoint = pushEndpoint(req.body?.endpoint)
+    await q(
+      'delete from admin.push_subscriptions where user_id=$1 and endpoint=$2',
+      [req.user.id, endpoint]
+    )
+    res.json({ ok: true })
+  }
+)
+app.get('/api/notifications', feature('crm'), async (req, res) => {
+  const [reminders, events] = await Promise.all([
+    q(
+      "select c.id,c.name,c.followup_date,c.status,c.note,(n.customer_id is not null) as read from admin.customers c left join admin.notification_reads n on n.customer_id=c.id and n.user_id=c.user_id and n.followup_date=c.followup_date where c.user_id=$1 and c.followup_date<=$2 and c.status not in ('Đã giải ngân','Không duyệt') order by c.followup_date limit 100",
+      [req.user.id, today()]
+    ),
+    q(
+      "select id,kind,title,body,url,created_at,read_at from admin.notification_events where user_id=$1 and kind<>'followup_due' order by created_at desc limit 100",
+      [req.user.id]
+    )
+  ])
+  const items = [
+    ...reminders.rows.map(item => ({
+      ...item,
+      type: 'followup',
+      created_at: item.followup_date + 'T12:00:00.000Z'
+    })),
+    ...events.rows.map(item => ({
+      ...item,
+      type: 'system',
+      read: !!item.read_at
+    }))
+  ]
+  items.sort(
+    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+  )
+  res.json(items)
+})
 app.post('/api/notifications/read', feature('crm'), async (req, res) => {
   await q(
     "insert into admin.notification_reads(user_id,customer_id,followup_date) select user_id,id,followup_date from admin.customers where user_id=$1 and followup_date<=$2 and status not in ('Đã giải ngân','Không duyệt') on conflict(user_id,customer_id,followup_date) do nothing",
     [req.user.id, today()]
+  )
+  await q(
+    'update admin.notification_events set read_at=$1 where user_id=$2 and read_at is null',
+    [stamp(), req.user.id]
   )
   res.json({ ok: true })
 })
@@ -1392,7 +1595,13 @@ app.patch('/api/admin/users/:id', async (req, res) => {
   const uid = id(req.params.id),
     b = req.body
   check(typeof b.active === 'boolean')
-  await tx(async c => {
+  const changed = await tx(async c => {
+    const current = await one(
+      "select active from admin.users where id=$1 and role='user'" + lock,
+      [uid],
+      c
+    )
+    if (!current) throw fail(404, 'Không tìm thấy tài khoản')
     const r = await c.query(
       "update admin.users set name=$1,active=$2 where id=$3 and role='user'",
       [text(b.name, 100, true), b.active, uid]
@@ -1401,7 +1610,17 @@ app.patch('/api/admin/users/:id', async (req, res) => {
     if (!b.active)
       await c.query('delete from admin.sessions where user_id=$1', [uid])
     await audit(c, req.user.id, 'update_user', uid)
+    return Boolean(current.active) !== b.active
   })
+  if (changed)
+    await notifyUser(uid, {
+      kind: b.active ? 'account_activated' : 'account_deactivated',
+      title: b.active ? 'Tài khoản đã được kích hoạt' : 'Tài khoản đã bị khóa',
+      body: b.active
+        ? 'Bạn có thể đăng nhập lại vào HD Rate Pro.'
+        : 'Vui lòng liên hệ quản trị viên để được hỗ trợ.',
+      dedupeKey: 'account-status:' + uid + ':' + token()
+    })
   res.json({ ok: true })
 })
 app.post('/api/admin/users/:id/reset', async (req, res) => {
@@ -1447,48 +1666,56 @@ app.post('/api/admin/users/:id/renew', async (req, res) => {
     amount = int(b.amount),
     reference = text(b.reference, 100, true)
   check(m + d > 0, 'Số tháng hoặc ngày phải lớn hơn 0')
-  res.json(
-    await tx(async c => {
-      const u = await one(
-        "select * from admin.users where id=$1 and role='user'" + lock,
-        [uid],
-        c
-      )
-      if (!u) throw fail(404, 'Không tìm thấy tài khoản')
-      const p = await one(
-        'select * from admin.plans where id=$1 and active=true',
-        [id(b.planId)],
-        c
-      )
-      check(p, 'Gói không hoạt động')
-      const base =
-          Date.parse(u.expires_at) > Date.now() ? u.expires_at : stamp(),
-        end = plus(base, m, d)
-      await c.query(
-        'update admin.users set plan_id=$1,expires_at=$2 where id=$3',
-        [p.id, end, uid]
-      )
-      await c.query(
-        'insert into admin.payments(user_id,admin_id,plan_id,plan_name,amount,months,days,previous_expiry,new_expiry,reference,note,paid_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
-        [
-          uid,
-          req.user.id,
-          p.id,
-          p.name,
-          amount,
-          m,
-          d,
-          u.expires_at,
-          end,
-          reference,
-          text(b.note || '', 300),
-          stamp()
-        ]
-      )
-      await audit(c, req.user.id, 'renew', uid)
-      return { expires_at: end }
-    })
-  )
+  const result = await tx(async c => {
+    const u = await one(
+      "select * from admin.users where id=$1 and role='user'" + lock,
+      [uid],
+      c
+    )
+    if (!u) throw fail(404, 'Không tìm thấy tài khoản')
+    const p = await one(
+      'select * from admin.plans where id=$1 and active=true',
+      [id(b.planId)],
+      c
+    )
+    check(p, 'Gói không hoạt động')
+    const base =
+        Date.parse(u.expires_at) > Date.now() ? u.expires_at : stamp(),
+      end = plus(base, m, d)
+    await c.query(
+      'update admin.users set plan_id=$1,expires_at=$2 where id=$3',
+      [p.id, end, uid]
+    )
+    await c.query(
+      'insert into admin.payments(user_id,admin_id,plan_id,plan_name,amount,months,days,previous_expiry,new_expiry,reference,note,paid_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
+      [
+        uid,
+        req.user.id,
+        p.id,
+        p.name,
+        amount,
+        m,
+        d,
+        u.expires_at,
+        end,
+        reference,
+        text(b.note || '', 300),
+        stamp()
+      ]
+    )
+    await audit(c, req.user.id, 'renew', uid)
+    return { expires_at: end }
+  })
+  await notifyUser(uid, {
+    kind: 'subscription_renewed',
+    title: 'Gói thuê bao đã được gia hạn',
+    body:
+      'Tài khoản của bạn được gia hạn đến ' +
+      result.expires_at.slice(0, 10) +
+      '.',
+    dedupeKey: 'subscription-renewal:' + reference
+  })
+  res.json(result)
 })
 app.get('/api/admin/payments', async (req, res) =>
   res.json(
@@ -1658,6 +1885,15 @@ if (process.env.AUTO_MIGRATE !== 'false') {
   await migrate()
   await migrateLegacyConfig()
 }
+const notificationSweep = setInterval(() => {
+  publishDueFollowups().catch(error =>
+    console.error('Notification schedule failed', error.message)
+  )
+}, 60000)
+notificationSweep.unref()
+publishDueFollowups().catch(error =>
+  console.error('Notification schedule failed', error.message)
+)
 const server = app.listen(port, process.env.HOST || '0.0.0.0', () =>
   console.log(
     'HD RATE PRO v3.3.1 · http://localhost:' +
@@ -1669,6 +1905,7 @@ const server = app.listen(port, process.env.HOST || '0.0.0.0', () =>
 for (const sig of ['SIGINT', 'SIGTERM'])
   process.on(sig, () =>
     server.close(async () => {
+      clearInterval(notificationSweep)
       await pool.end()
       process.exit(0)
     })

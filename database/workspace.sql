@@ -27,11 +27,17 @@ CREATE TABLE IF NOT EXISTS admin.quote_terms (
 ALTER TABLE admin.quote_terms ENABLE ROW LEVEL SECURITY;
 CREATE TABLE IF NOT EXISTS admin.preferences(user_id BIGINT PRIMARY KEY REFERENCES admin.users(id) ON DELETE CASCADE,dark BOOLEAN NOT NULL DEFAULT FALSE,reminders BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS admin.notification_reads(user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,customer_id BIGINT NOT NULL REFERENCES admin.customers(id) ON DELETE CASCADE,followup_date TEXT NOT NULL,PRIMARY KEY(user_id,customer_id,followup_date));
+CREATE TABLE IF NOT EXISTS admin.notification_events(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,url TEXT NOT NULL DEFAULT '/#notifications',dedupe_key TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL,read_at TIMESTAMPTZ,UNIQUE(user_id,dedupe_key));
+CREATE INDEX IF NOT EXISTS notification_events_user_idx ON admin.notification_events(user_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS admin.push_subscriptions(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,endpoint TEXT NOT NULL UNIQUE,p256dh TEXT NOT NULL,auth TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL,updated_at TIMESTAMPTZ NOT NULL);
+CREATE INDEX IF NOT EXISTS push_subscriptions_user_idx ON admin.push_subscriptions(user_id);
 ALTER TABLE admin.customers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE admin.targets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE admin.quotes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE admin.preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE admin.notification_reads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin.notification_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin.push_subscriptions ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON ALL TABLES IN SCHEMA admin FROM PUBLIC;
 -- Do not silently alter feature entitlements of existing plans; grant CRM/targets/quotes in admin UI.
 COMMIT;
