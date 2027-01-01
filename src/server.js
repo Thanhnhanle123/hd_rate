@@ -19,7 +19,7 @@ import {
   documents,
   installmentSuggestions,
   packageAvailable,
-  packageSupportsInsurance,
+  packageRequiresInsurance,
   packages
 } from './finance.js'
 import {
@@ -490,7 +490,7 @@ app.get('/api/finance/packages', feature('finance'), async (req, res) =>
       .map(([id, p]) => ({
         id,
         label: p.label,
-        insured: packageSupportsInsurance(p)
+        insured: packageRequiresInsurance(p)
       }))
   )
 )
