@@ -41,14 +41,23 @@ export function calculate(input,config=packages(),now=new Date()){
  return {price,down,loan,dp,age,rate:p.rate,label:p.label,demo:packageId==='demo',rows:rows.sort((a,b)=>a.tenor-b.tenor)};
 }
 export function installmentSuggestions(input,config=packages(),now=new Date()){
- const {price}=input;
+ const {price,down:currentDown}=input;
  if(!Number.isSafeInteger(price)||price<=0||price>1e9)throw Error('Giá xe không hợp lệ');
- return Array.from({length:17},(_,i)=>i*5).map(percent=>{
-  const maxDown=Math.floor((price-1)/1000)*1000;
-  const down=Math.min(Math.round(price*percent/100/1000)*1000,maxDown);
+ const maxDown=Math.floor((price-1)/1000)*1000,
+  suggestions=Array.from({length:17},(_,i)=>i*5).map(percent=>{
+  const down=Math.min(Math.ceil(price*percent/10_000_000)*100_000,maxDown);
   const result=calculate({...input,down},config,now);
   return {percent,down,loan:result.loan,rows:result.rows};
  });
+ if(currentDown!=null){
+  if(!Number.isSafeInteger(currentDown)||currentDown<0||currentDown>=price)throw Error('Giá xe hoặc trả trước không hợp lệ');
+  const percent=Number((currentDown/price*100).toFixed(6));
+  if(!suggestions.some(item=>item.percent===percent&&item.down===currentDown)){
+   const result=calculate({...input,down:currentDown},config,now);
+   suggestions.push({percent,down:currentDown,loan:result.loan,rows:result.rows,current:true});
+  }
+ }
+ return suggestions.sort((a,b)=>a.percent-b.percent);
 }
 export function documents(loan,dp,vehicleType,rules=null){
  if(!Number.isSafeInteger(loan)||loan<=0||!Number.isFinite(dp)||dp<0||dp>100||!['normal','low_risk'].includes(vehicleType))throw Error('Thông tin chứng từ không hợp lệ');
