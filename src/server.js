@@ -1289,7 +1289,7 @@ app.delete('/api/quotes/:id', feature('quotations'), async (req, res) => {
   if (!r.rowCount) throw fail(404, 'Không tìm thấy báo giá')
   res.json({ ok: true })
 })
-app.get('/api/notifications/push-config', feature('crm'), (req, res) =>
+app.get('/api/notifications/push-config', (req, res) =>
   res.json({
     enabled: pushConfigured,
     publicKey: pushConfigured ? vapidPublicKey : null
@@ -1297,7 +1297,6 @@ app.get('/api/notifications/push-config', feature('crm'), (req, res) =>
 )
 app.post(
   '/api/notifications/push-subscriptions',
-  feature('crm'),
   async (req, res) => {
     if (!pushConfigured)
       throw fail(503, 'Thông báo push chưa được cấu hình trên máy chủ')
@@ -1320,7 +1319,6 @@ app.post(
 )
 app.delete(
   '/api/notifications/push-subscriptions',
-  feature('crm'),
   async (req, res) => {
     const endpoint = pushEndpoint(req.body?.endpoint)
     await q(
