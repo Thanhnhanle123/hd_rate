@@ -1530,6 +1530,20 @@ app.get('/api/admin/config', async (req, res) => {
 })
 app.get('/api/admin/config/:key', async (req, res) => {
   const key = req.params.key
+  if (key === 'schedule') {
+    const current = await one(
+      'select value,updated_at from admin.private_config where key=$1',
+      [key]
+    )
+    const updatedAt = current?.updated_at
+      ? new Date(current.updated_at).toISOString()
+      : null
+    return res.json({
+      value: Array.isArray(current?.value) ? current.value : [],
+      revision: updatedAt,
+      updatedAt
+    })
+  }
   if (!isRelationalConfig(key))
     throw fail(404, 'Không tìm thấy cấu hình quan hệ')
   res.json(await getConfig(key))
@@ -1555,14 +1569,41 @@ app.put('/api/admin/config/:key', async (req, res) => {
   } catch (e) {
     throw fail(400, e.message)
   }
+  let updatedAt
   await tx(async c => {
+    const current =
+      key === 'schedule'
+        ? await one(
+            'select updated_at from admin.private_config where key=$1' + lock,
+            [key],
+            c
+          )
+        : null
+    if (key === 'schedule' && req.body.revision !== undefined) {
+      const currentRevision = current?.updated_at
+        ? new Date(current.updated_at).toISOString()
+        : null
+      if ((req.body.revision ?? null) !== currentRevision)
+        throw fail(409, 'Lịch vừa được cập nhật. Vui lòng tải lại trước khi lưu.')
+    }
+    updatedAt = new Date(
+      Math.max(
+        Date.now(),
+        current?.updated_at ? new Date(current.updated_at).getTime() + 1 : 0
+      )
+    ).toISOString()
     await c.query(
       'insert into admin.private_config(key,value,updated_at) values($1,$2,$3) on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at',
-      [key, JSON.stringify(value), stamp()]
+      [key, JSON.stringify(value), updatedAt]
     )
     await audit(c, req.user.id, 'update_config', key)
   })
-  res.json({ ok: true, count: Object.keys(value).length })
+  res.json({
+    ok: true,
+    count: Array.isArray(value) ? value.length : Object.keys(value).length,
+    revision: updatedAt,
+    updatedAt
+  })
 })
 app.get('/api/admin/audit', async (req, res) =>
   res.json(
