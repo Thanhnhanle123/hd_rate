@@ -14,11 +14,17 @@ export function ageMonths(dob,now=new Date()){
  if(months<0||months>150*12)throw Error('Ngày sinh không hợp lệ');
  return months;
 }
+export function packageAvailable(p,now=new Date()){
+ const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Ho_Chi_Minh',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
+ return (!p.validFrom||String(p.validFrom).slice(0,10)<=today)&&(!p.validTo||String(p.validTo).slice(0,10)>=today);
+}
 export function calculate(input,config=packages(),now=new Date()){
  const {price,down,packageId,dob,insured=false}=input;
  if(!Number.isSafeInteger(price)||!Number.isSafeInteger(down)||price<=0||price>1e9||down<0||down>=price||typeof insured!=='boolean')throw Error('Giá xe hoặc trả trước không hợp lệ');
  if(typeof packageId!=='string'||!Object.hasOwn(config,packageId))throw Error('Gói lãi suất không khả dụng');
- const p=config[packageId],loan=price-down,dp=down/price*100,age=ageMonths(dob,now),rows=[];
+ const p=config[packageId];
+ if(!packageAvailable(p,now))throw Error('Chương trình lãi suất chưa hoặc không còn hiệu lực');
+ const loan=price-down,dp=down/price*100,age=ageMonths(dob,now),rows=[];
  for(const e of p.entries){
   if(age!==null&&(age<216||age+e.tenor>840))continue;
   if((e.minPercent!=null&&dp+0.5<e.minPercent)||(e.maxPercent!=null&&dp-0.5>e.maxPercent)||(e.minLoan!=null&&loan<e.minLoan)||(e.maxLoan!=null&&loan>e.maxLoan))continue;

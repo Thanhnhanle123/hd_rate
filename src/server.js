@@ -9,7 +9,13 @@ import {
 } from './config-store.js'
 import { validatedConfig } from './config-validation.js'
 import { lock, migrate, pool, q, sqlite, tx } from './db.js'
-import { ageMonths, calculate, documents, packages } from './finance.js'
+import {
+  ageMonths,
+  calculate,
+  documents,
+  packageAvailable,
+  packages
+} from './finance.js'
 import {
   digest,
   hashPassword,
@@ -416,11 +422,13 @@ app.get('/api/subscription/payments', async (req, res) =>
 )
 app.get('/api/finance/packages', feature('finance'), async (req, res) =>
   res.json(
-    Object.entries(await getPackages()).map(([id, p]) => ({
-      id,
-      label: p.label,
-      insured: p.entries.some(e => e.coef != null)
-    }))
+    Object.entries(await getPackages())
+      .filter(([, p]) => packageAvailable(p))
+      .map(([id, p]) => ({
+        id,
+        label: p.label,
+        insured: p.entries.some(e => e.coef != null)
+      }))
   )
 )
 app.post('/api/finance/calculate', feature('finance'), async (req, res) => {
