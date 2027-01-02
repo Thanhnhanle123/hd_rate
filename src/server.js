@@ -21,6 +21,7 @@ import {
   installmentSuggestions,
   packageAvailable,
   packageRequiresInsurance,
+  packageSupportsInsurance,
   packages
 } from './finance.js'
 import {
@@ -615,7 +616,8 @@ app.get('/api/finance/packages', feature('finance'), async (req, res) =>
       .map(([id, p]) => ({
         id,
         label: p.label,
-        insured: packageRequiresInsurance(p)
+        insured: packageRequiresInsurance(p),
+        insuranceAllowed: packageSupportsInsurance(p)
       }))
   )
 )

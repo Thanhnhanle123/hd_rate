@@ -19,7 +19,12 @@ export function packageAvailable(p,now=new Date()){
  return (!p.validFrom||String(p.validFrom).slice(0,10)<=today)&&(!p.validTo||String(p.validTo).slice(0,10)>=today);
 }
 export function packageRequiresInsurance(p){
- return p.insuranceAllowed??p.entries.some(e=>e.coef!=null);
+ return p.insuranceAllowed === undefined
+   ? p.entries.some(e => e.coef != null)
+   : p.insuranceAllowed === true;
+}
+export function packageSupportsInsurance(p){
+ return p.entries.some(e=>e.coef!=null);
 }
 export function calculate(input,config=packages(),now=new Date()){
  const {price,down,packageId,dob,insured=false}=input;
@@ -28,7 +33,7 @@ export function calculate(input,config=packages(),now=new Date()){
  const p=config[packageId];
  if(!packageAvailable(p,now))throw Error('Chương trình lãi suất chưa hoặc không còn hiệu lực');
  if(packageRequiresInsurance(p)&&!insured)throw Error('Gói lãi suất này bắt buộc có bảo hiểm khoản vay');
- if(insured&&!packageRequiresInsurance(p))throw Error('Gói lãi suất không hỗ trợ bảo hiểm khoản vay');
+ if(insured&&!packageSupportsInsurance(p))throw Error('Gói lãi suất không hỗ trợ bảo hiểm khoản vay');
  const loan=price-down,dp=down/price*100,age=ageMonths(dob,now),rows=[];
  for(const e of p.entries){
   if(age!==null&&(age<216||age+e.tenor>840))continue;
