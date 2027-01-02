@@ -257,6 +257,51 @@ async function publishDueFollowups () {
         dedupeKey: 'followup:' + item.id + ':' + item.followup_date
       })
   }
+  const loanConfigs = (
+    await q(
+      "select c.user_id,coalesce(p.reminders,true) as reminders,coalesce(p.reminder_days,1) as reminder_days from admin.customers c left join admin.preferences p on p.user_id=c.user_id where c.status='Đã giải ngân' and c.tenor is not null and c.paid_periods<c.tenor and c.payment_day is not null group by c.user_id,p.reminders,p.reminder_days"
+    )
+  ).rows
+  for (const config of loanConfigs) {
+    if (!config.reminders) continue
+    const customers = (
+      await q(
+        "select id,name,payment_day,tenor,paid_periods,contract_code,loan from admin.customers where user_id=$1 and status='Đã giải ngân' and tenor is not null and paid_periods<tenor and payment_day is not null order by payment_day,name",
+        [config.user_id]
+      )
+    ).rows
+    const now = new Date(Date.now() + 7 * 3600000)
+    const groups = new Map()
+    for (const customer of customers) {
+      let due = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+      const currentMonthLastDay = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth() + 1, 0)).getUTCDate()
+      due = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth(), Math.min(Number(customer.payment_day), currentMonthLastDay)))
+      let todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+      let dueUtc = Date.UTC(due.getUTCFullYear(), due.getUTCMonth(), due.getUTCDate())
+      if (dueUtc < todayUtc) {
+        due = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
+        const nextMonthLastDay = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth() + 1, 0)).getUTCDate()
+        due = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth(), Math.min(Number(customer.payment_day), nextMonthLastDay)))
+        dueUtc = Date.UTC(due.getUTCFullYear(), due.getUTCMonth(), due.getUTCDate())
+      }
+      const diff = Math.round((dueUtc - todayUtc) / 86400000)
+      if (diff < 0 || diff > Number(config.reminder_days)) continue
+      const key = String(customer.payment_day)
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(customer)
+    }
+    for (const [paymentDay, rows] of groups) {
+      const names = rows.map(row => row.name).join(', ')
+      const periodSummary = rows.map(row => `${row.name}: còn ${Math.max(0, Number(row.tenor) - Number(row.paid_periods))}/${row.tenor} kỳ`).join('; ')
+      await notifyUser(config.user_id, {
+        kind: 'loan_payment_due',
+        title: `Ngày ${paymentDay}: thanh toán góp cho ${rows.length} khách hàng`,
+        body: periodSummary,
+        dedupeKey: `loan-payment:${now.toISOString().slice(0,7)}:${paymentDay}`,
+        url: '/#notifications'
+      })
+    }
+  }
 }
 function pushEndpoint (value) {
   const endpoint = text(value, 2048, true)
@@ -760,8 +805,20 @@ function customerInput (b) {
   const group = text(b.bonus_group || '', 1),
     tenor =
       b.tenor === '' || b.tenor == null ? null : int(Number(b.tenor), 1, 120),
+    paymentDay =
+      b.payment_day === '' || b.payment_day == null
+        ? null
+        : int(Number(b.payment_day), 1, 31),
+    paidPeriods =
+      b.paid_periods === '' || b.paid_periods == null
+        ? 0
+        : int(Number(b.paid_periods), 0, 120),
     insured = Boolean(b.insured),
     holiday = b.product === 'MC' && Boolean(b.holiday)
+  if (paidPeriods && tenor !== null)
+    check(paidPeriods <= tenor, 'Số kỳ đã đóng không được vượt quá kỳ hạn hợp đồng')
+  if (b.status === 'Đã giải ngân' && paymentDay === null)
+    check(paymentDay !== null, 'Vui lòng nhập ngày thanh toán hàng tháng')
   if (b.status === 'Đã giải ngân' && ['MC', 'DL'].includes(b.product))
     check(group && tenor !== null, 'Hợp đồng đã giải ngân cần có nhóm thưởng và kỳ hạn')
   if (group)
@@ -789,7 +846,9 @@ function customerInput (b) {
     group,
     tenor,
     insured,
-    holiday
+    holiday,
+    paymentDay,
+    paidPeriods
   ]
 }
 app.get('/api/customers', feature('crm'), async (req, res) => {
@@ -828,7 +887,7 @@ app.get('/api/customers', feature('crm'), async (req, res) => {
 app.post('/api/customers', feature('crm'), async (req, res) => {
   const a = customerInput(req.body)
   const customer = await one(
-    'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning id',
+    'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,payment_day,paid_periods,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) returning id',
     [req.user.id, ...a, stamp(), stamp()]
   )
   await notifyUser(req.user.id, {
@@ -858,7 +917,7 @@ app.patch('/api/customers/:id', feature('crm'), async (req, res) => {
   if (!previous) throw fail(404, 'Không tìm thấy khách hàng')
     const updatedAt = stamp()
   const r = await q(
-      'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,bonus_group=$12,tenor=$13,insured=$14,holiday=$15,updated_at=$16 where id=$17 and user_id=$18',
+      'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,bonus_group=$12,tenor=$13,insured=$14,holiday=$15,payment_day=$16,paid_periods=$17,updated_at=$18 where id=$19 and user_id=$20',
       [...a, updatedAt, customerId, req.user.id]
     )
   if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
@@ -1402,6 +1461,14 @@ app.post('/api/notifications/read', feature('crm'), async (req, res) => {
   )
   }
   res.json({ ok: true })
+})
+app.get('/api/notifications/:id/detail', feature('crm'), async (req, res) => {
+  const event = await one(
+    'select id,kind,title,body,url,created_at,read_at from admin.notification_events where id=$1 and user_id=$2',
+    [id(req.params.id), req.user.id]
+  )
+  if (!event) throw fail(404, 'Không tìm thấy thông báo')
+  res.json(event)
 })
 app.patch('/api/notifications/:id/read', feature('crm'), async (req, res) => {
   const r = await q(
