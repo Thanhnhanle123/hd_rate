@@ -146,22 +146,26 @@ const statusList = [
 ]
 const join =
   'select u.*,p.name as plan_name,p.price,p.features,p.active as plan_active,p.max_sessions from admin.users u left join admin.plans p on p.id=u.plan_id'
-const publicUser = u => ({
-  id: String(u.id),
-  username: u.username,
-  name: u.name,
-  role: u.role,
-  active: !!u.active,
-  mustChange: !!u.must_change,
-  plan: u.plan_name,
-  planId: u.plan_id ? String(u.plan_id) : null,
-  price: u.price,
-  expiresAt: u.expires_at,
-  subscribed:
-    u.role === 'admin' ||
-    (!!u.plan_active && Date.parse(u.expires_at) > Date.now()),
-  features: u.role === 'admin' ? F : u.features || []
-})
+const publicUser = u => {
+  const permissions = u.permissions == null ? null : u.permissions.filter(f => F.includes(f))
+  return {
+    id: String(u.id),
+    username: u.username,
+    name: u.name,
+    role: u.role,
+    active: !!u.active,
+    mustChange: !!u.must_change,
+    plan: u.plan_name,
+    planId: u.plan_id ? String(u.plan_id) : null,
+    price: u.price,
+    expiresAt: u.expires_at,
+    permissions,
+    subscribed:
+      u.role === 'admin' ||
+      (!!u.plan_active && Date.parse(u.expires_at) > Date.now()),
+    features: u.role === 'admin' ? F : (permissions === null ? u.features || [] : permissions)
+  }
+}
 const one = async (sql, args = [], c = { query: q }) =>
   (await c.query(sql, args)).rows[0]
 async function sendPush (userId, subscriptionId, endpoint, keys, payload) {
@@ -1569,6 +1573,9 @@ app.post('/api/admin/users', async (req, res) => {
   const h = await hashPassword(b.password),
     p = id(b.planId),
     days = int(b.trialDays, 0, 365)
+  check(b.permissions === undefined || b.permissions === null ||
+    (Array.isArray(b.permissions) && b.permissions.every(f => F.includes(f))),
+    'Danh sách quyền không hợp lệ')
   res.status(201).json(
     await tx(async c => {
       check(
@@ -1580,8 +1587,9 @@ app.post('/api/admin/users', async (req, res) => {
         'Gói không hoạt động'
       )
       const r = await one(
-        'insert into admin.users(username,name,password_hash,plan_id,expires_at,created_at) values($1,$2,$3,$4,$5,$6) returning id',
-        [u, text(b.name, 100, true), h, p, future(days), stamp()],
+        'insert into admin.users(username,name,password_hash,plan_id,expires_at,permissions,created_at) values($1,$2,$3,$4,$5,$6,$7) returning id',
+        [u, text(b.name, 100, true), h, p, future(days),
+         b.permissions == null ? null : [...new Set(b.permissions)], stamp()],
         c
       )
       await audit(c, req.user.id, 'create_user', r.id)
@@ -1593,6 +1601,9 @@ app.patch('/api/admin/users/:id', async (req, res) => {
   const uid = id(req.params.id),
     b = req.body
   check(typeof b.active === 'boolean')
+  check(b.permissions === undefined || b.permissions === null ||
+    (Array.isArray(b.permissions) && b.permissions.every(f => F.includes(f))),
+    'Danh sách quyền không hợp lệ')
   const changed = await tx(async c => {
     const current = await one(
       "select active from admin.users where id=$1 and role='user'" + lock,
@@ -1601,8 +1612,10 @@ app.patch('/api/admin/users/:id', async (req, res) => {
     )
     if (!current) throw fail(404, 'Không tìm thấy tài khoản')
     const r = await c.query(
-      "update admin.users set name=$1,active=$2 where id=$3 and role='user'",
-      [text(b.name, 100, true), b.active, uid]
+      "update admin.users set name=$1,active=$2,permissions=$3 where id=$4 and role='user'",
+      [text(b.name, 100, true), b.active,
+       b.permissions === undefined ? null : (b.permissions === null ? null : [...new Set(b.permissions)]),
+       uid]
     )
     if (!r.rowCount) throw fail(404, 'Không tìm thấy tài khoản')
     if (!b.active)

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS admin.users (
     must_change BOOLEAN NOT NULL DEFAULT TRUE,
     plan_id BIGINT REFERENCES admin.plans(id),
     expires_at TIMESTAMPTZ,
+    permissions TEXT[],
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_login TIMESTAMPTZ
 );
