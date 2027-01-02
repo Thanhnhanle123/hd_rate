@@ -259,20 +259,22 @@ async function publishDueFollowups () {
   }
   const loanConfigs = (
     await q(
-      "select c.user_id,coalesce(p.reminders,true) as reminders,coalesce(p.reminder_days,1) as reminder_days from admin.customers c left join admin.preferences p on p.user_id=c.user_id where c.status='Đã giải ngân' and c.tenor is not null and c.paid_periods<c.tenor and c.payment_day is not null group by c.user_id,p.reminders,p.reminder_days"
+      "select c.user_id,coalesce(p.reminders,true) as reminders,coalesce(p.reminder_days,1) as reminder_days from admin.customers c left join admin.preferences p on p.user_id=c.user_id where c.status='Đã giải ngân' and c.tenor is not null and c.payment_day is not null group by c.user_id,p.reminders,p.reminder_days"
     )
   ).rows
   for (const config of loanConfigs) {
     if (!config.reminders) continue
     const customers = (
       await q(
-        "select id,name,payment_day,tenor,paid_periods,contract_code,loan from admin.customers where user_id=$1 and status='Đã giải ngân' and tenor is not null and paid_periods<tenor and payment_day is not null order by payment_day,name",
+        "select id,name,payment_day,tenor,disbursed_date,contract_code,loan from admin.customers where user_id=$1 and status='Đã giải ngân' and tenor is not null and payment_day is not null order by payment_day,name",
         [config.user_id]
       )
     ).rows
     const now = new Date(Date.now() + 7 * 3600000)
     const groups = new Map()
-    for (const customer of customers) {
+    for (const rawCustomer of customers) {
+      const customer = withPaidPeriods(rawCustomer)
+      if (customer.remaining_periods <= 0) continue
       let due = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
       const currentMonthLastDay = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth() + 1, 0)).getUTCDate()
       due = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth(), Math.min(Number(customer.payment_day), currentMonthLastDay)))
@@ -292,7 +294,10 @@ async function publishDueFollowups () {
     }
     for (const [paymentDay, rows] of groups) {
       const names = rows.map(row => row.name).join(', ')
-      const periodSummary = rows.map(row => `${row.name}: còn ${Math.max(0, Number(row.tenor) - Number(row.paid_periods))}/${row.tenor} kỳ`).join('; ')
+      const periodSummary = rows.map(row => {
+        const derived = withPaidPeriods(row)
+        return `${row.name}: còn ${derived.remaining_periods}/${row.tenor} kỳ`
+      }).join('; ')
       await notifyUser(config.user_id, {
         kind: 'loan_payment_due',
         title: `Ngày ${paymentDay}: thanh toán góp cho ${rows.length} khách hàng`,
@@ -797,6 +802,26 @@ app.post('/api/address/convert', feature('address'), async (req, res) => {
     })
   )
 })
+function withPaidPeriods (customer, now = new Date()) {
+  if (!customer) return customer
+  const tenor = Number(customer.tenor || 0),
+    paymentDay = Number(customer.payment_day || 0),
+    disbursed = customer.disbursed_date
+      ? new Date(String(customer.disbursed_date).slice(0, 10) + 'T00:00:00Z')
+      : null
+  if (!tenor || !paymentDay || !disbursed || !Number.isFinite(+disbursed))
+    return { ...customer, paid_periods: 0, remaining_periods: tenor }
+  const today = new Date(new Date(now).toISOString().slice(0, 10) + 'T00:00:00Z')
+  let paid = 0
+  for (let month = 0; month < tenor; month++) {
+    const dueMonth = new Date(Date.UTC(disbursed.getUTCFullYear(), disbursed.getUTCMonth() + month, 1))
+    const lastDay = new Date(Date.UTC(dueMonth.getUTCFullYear(), dueMonth.getUTCMonth() + 1, 0)).getUTCDate()
+    const due = new Date(Date.UTC(dueMonth.getUTCFullYear(), dueMonth.getUTCMonth(), Math.min(paymentDay, lastDay)))
+    if (due >= disbursed && due <= today) paid++
+  }
+  paid = Math.min(paid, tenor)
+  return { ...customer, paid_periods: paid, remaining_periods: tenor - paid }
+}
 function customerInput (b) {
   check(
     ['MC', 'DL', 'Khác'].includes(b.product) && statusList.includes(b.status),
@@ -809,14 +834,8 @@ function customerInput (b) {
       b.payment_day === '' || b.payment_day == null
         ? null
         : int(Number(b.payment_day), 1, 31),
-    paidPeriods =
-      b.paid_periods === '' || b.paid_periods == null
-        ? 0
-        : int(Number(b.paid_periods), 0, 120),
     insured = Boolean(b.insured),
     holiday = b.product === 'MC' && Boolean(b.holiday)
-  if (paidPeriods && tenor !== null)
-    check(paidPeriods <= tenor, 'Số kỳ đã đóng không được vượt quá kỳ hạn hợp đồng')
   if (b.status === 'Đã giải ngân' && paymentDay === null)
     check(paymentDay !== null, 'Vui lòng nhập ngày thanh toán hàng tháng')
   if (b.status === 'Đã giải ngân' && ['MC', 'DL'].includes(b.product))
@@ -847,8 +866,7 @@ function customerInput (b) {
     tenor,
     insured,
     holiday,
-    paymentDay,
-    paidPeriods
+    paymentDay
   ]
 }
 app.get('/api/customers', feature('crm'), async (req, res) => {
@@ -882,12 +900,12 @@ app.get('/api/customers', feature('crm'), async (req, res) => {
         (args.length + 2),
       [...args, size, (page - 1) * size]
     )
-  res.json({ items: r.rows, total: Number(n.n), page, size })
+  res.json({ items: r.rows.map(customer => withPaidPeriods(customer)), total: Number(n.n), page, size })
 })
 app.post('/api/customers', feature('crm'), async (req, res) => {
   const a = customerInput(req.body)
   const customer = await one(
-    'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,payment_day,paid_periods,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) returning id',
+    'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,payment_day,paid_periods,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0,$18,$19) returning id',
     [req.user.id, ...a, stamp(), stamp()]
   )
   await notifyUser(req.user.id, {
@@ -897,7 +915,10 @@ app.post('/api/customers', feature('crm'), async (req, res) => {
     dedupeKey: 'customer-created:' + customer.id,
     url: '/#customers'
   })
-  res.status(201).json(customer)
+  res.status(201).json(withPaidPeriods(await one(
+    'select * from admin.customers where id=$1',
+    [customer.id]
+  )))
 })
 app.get('/api/customers/:id', feature('crm'), async (req, res) => {
   const r = await one(
@@ -905,7 +926,7 @@ app.get('/api/customers/:id', feature('crm'), async (req, res) => {
     [id(req.params.id), req.user.id]
   )
   if (!r) throw fail(404, 'Không tìm thấy khách hàng')
-  res.json(r)
+  res.json(withPaidPeriods(r))
 })
 app.patch('/api/customers/:id', feature('crm'), async (req, res) => {
   const a = customerInput(req.body),
@@ -917,7 +938,7 @@ app.patch('/api/customers/:id', feature('crm'), async (req, res) => {
   if (!previous) throw fail(404, 'Không tìm thấy khách hàng')
     const updatedAt = stamp()
   const r = await q(
-      'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,bonus_group=$12,tenor=$13,insured=$14,holiday=$15,payment_day=$16,paid_periods=$17,updated_at=$18 where id=$19 and user_id=$20',
+      'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,bonus_group=$12,tenor=$13,insured=$14,holiday=$15,payment_day=$16,paid_periods=0,updated_at=$17 where id=$18 and user_id=$19',
       [...a, updatedAt, customerId, req.user.id]
     )
   if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
