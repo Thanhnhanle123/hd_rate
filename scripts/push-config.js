@@ -1,7 +1,7 @@
 import fs from 'node:fs';
-import {tx,pool,migrate} from './db.js';
-import {getConfig,isRelationalConfig,replaceConfig,migrateLegacyConfig} from './config-store.js';
-import {validatedConfig} from './config-validation.js';
+import {tx,pool,migrate} from '../src/infrastructure/database.js';
+import {getConfig,isRelationalConfig,replaceConfig,migrateLegacyConfig} from '../src/config/store.js';
+import {validatedConfig} from '../src/config/validation.js';
 const args=process.argv.slice(2);
 const names=[...new Set(args.filter(x=>!['--i-have-permission','--replace'].includes(x)))];
 try{

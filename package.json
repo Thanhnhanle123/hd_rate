@@ -9,12 +9,12 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "admin": "node src/create-admin.js",
+    "admin": "node scripts/create-admin.js",
     "test": "node --test",
-    "migrate": "node src/migrate.js",
+    "migrate": "node scripts/migrate.js",
     "preadmin": "npm run migrate",
-    "import:legacy": "node src/import-legacy.js",
-    "config:push": "node src/push-config.js"
+    "import:legacy": "node scripts/import-legacy.js",
+    "config:push": "node scripts/push-config.js"
   },
   "dependencies": {
     "cors": "^2.8.6",

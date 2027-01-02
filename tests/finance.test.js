@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { installmentSuggestions } from './finance.js'
+import { installmentSuggestions } from '../src/services/finance-calculator.js'
 
 const config = {
   standard: {

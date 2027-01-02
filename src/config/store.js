@@ -1,7 +1,7 @@
 // DB is the source of truth for rates, document rules and support links.
 // Keep calculation API shapes compatible with finance.js. No JSON disk fallback.
-import {tx,sqlite,lock} from './db.js';
-import {validatedConfig} from './config-validation.js';
+import {tx,sqlite,lock} from '../infrastructure/database.js';
+import {validatedConfig} from './validation.js';
 export const configKeys=['rates','documents','links'];
 export const isRelationalConfig=key=>configKeys.includes(key);
 const pick=(row,props)=>{const out={};for(const [column,key] of props)if(row[column]!=null)out[key]=Number(row[column]);return out};

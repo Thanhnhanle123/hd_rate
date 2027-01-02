@@ -1,19 +1,41 @@
 import express from 'express'
 import { fileURLToPath } from 'node:url'
 import webPush from 'web-push'
+import { FEATURE_KEYS as F } from './config/constants.js'
+import {
+  env,
+  getPublicContactUrl,
+  validateServerConfig
+} from './config/env.js'
+import { check, date, fail, id, int, month, text } from './lib/http.js'
+import { future, plus, stamp, today } from './lib/time.js'
+import { createCustomerController } from './controllers/customers.js'
+import { createFinanceController } from './controllers/finance.js'
+import { createNotificationController } from './controllers/notifications.js'
+import { createCustomerModel } from './models/customers.js'
+import { createNotificationModel } from './models/notifications.js'
+import { createCustomerRouter } from './routes/customers.js'
+import { createFinanceRouter } from './routes/finance.js'
+import { createNotificationRouter } from './routes/notifications.js'
+import {
+  createCustomerService,
+  withPaidPeriods
+} from './services/customers.js'
+import { createFinanceService } from './services/finance.js'
+import { createNotificationService } from './services/notifications.js'
 import {
   calculateBonus,
   targetAchievementPercentages,
   validateBonusConfig
-} from './bonus.js'
+} from './services/bonus-calculator.js'
 import {
   getConfig,
   isRelationalConfig,
   migrateLegacyConfig,
   replaceConfig
-} from './config-store.js'
-import { validatedConfig } from './config-validation.js'
-import { lock, migrate, pool, q, sqlite, tx } from './db.js'
+} from './config/store.js'
+import { validatedConfig } from './config/validation.js'
+import { lock, migrate, pool, q, sqlite, tx } from './infrastructure/database.js'
 import {
   ageMonths,
   calculate,
@@ -23,7 +45,7 @@ import {
   packageRequiresInsurance,
   packageSupportsInsurance,
   packages
-} from './finance.js'
+} from './services/finance-calculator.js'
 import {
   digest,
   hashPassword,
@@ -32,15 +54,10 @@ import {
   token,
   usernameValid,
   verifyPassword
-} from './security.js'
+} from './lib/security.js'
 const app = express(),
-  prod = process.env.NODE_ENV === 'production',
-  port = Number(process.env.PORT || 3000),
-  origin = process.env.APP_ORIGIN || 'http://localhost:' + port,
-  proxy = process.env.PROXY_SECRET || ''
-if (prod && !origin.startsWith('https://'))
-  throw Error('APP_ORIGIN cần HTTPS ở production')
-if (proxy && proxy.length < 32) throw Error('PROXY_SECRET cần ít nhất 32 ký tự')
+  { production: prod, port, appOrigin: origin, proxySecret: proxy } = env
+validateServerConfig()
 app.disable('x-powered-by')
 app.use((req, res, next) => {
   res.set({
@@ -60,91 +77,10 @@ app.get('/health', async (req, res) => {
     res.status(503).json({ ok: false })
   }
 })
-const fail = (status, message) => Object.assign(Error(message), { status })
-const check = (ok, msg = 'Dữ liệu không hợp lệ') => {
-  if (!ok) throw fail(400, msg)
-}
-const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || '',
-  vapidPrivateKey = process.env.VAPID_PRIVATE_KEY || '',
-  vapidSubject = process.env.VAPID_SUBJECT || '',
+const { vapidPublicKey, vapidPrivateKey, vapidSubject } = env,
   pushConfigured = !!(vapidPublicKey && vapidPrivateKey && vapidSubject)
-if (
-  [vapidPublicKey, vapidPrivateKey, vapidSubject].some(Boolean) &&
-  !pushConfigured
-)
-  throw Error('VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY và VAPID_SUBJECT cần cấu hình cùng nhau')
 if (pushConfigured)
   webPush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey)
-const text = (s, max = 100, required = false) => {
-  check(
-    typeof s === 'string' && s.length <= max && (!required || s.trim()),
-    'Văn bản không hợp lệ'
-  )
-  return s.trim()
-}
-const int = (n, min = 0, max = 1e9) => {
-  check(Number.isSafeInteger(n) && n >= min && n <= max, 'Số không hợp lệ')
-  return n
-}
-const id = n => {
-  check(/^\d{1,15}$/.test(String(n)) && Number(n) > 0, 'ID không hợp lệ')
-  return Number(n)
-}
-const date = s => {
-  check(
-    typeof s === 'string' &&
-      /^\d{4}-\d{2}-\d{2}$/.test(s) &&
-      Number.isFinite(Date.parse(s)) &&
-      new Date(s).toISOString().slice(0, 10) === s,
-    'Ngày không hợp lệ'
-  )
-  return s
-}
-const month = s => {
-  check(
-    typeof s === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(s),
-    'Tháng không hợp lệ'
-  )
-  return s
-}
-const stamp = () => new Date().toISOString(),
-  today = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10),
-  future = d => new Date(Date.now() + d * 86400000).toISOString()
-const plus = (base, m, d) => {
-  const a = new Date(new Date(base).getTime() + 7 * 3600000)
-  const day = a.getUTCDate()
-  a.setUTCDate(1)
-  a.setUTCMonth(a.getUTCMonth() + m)
-  const end = new Date(
-    Date.UTC(a.getUTCFullYear(), a.getUTCMonth() + 1, 0)
-  ).getUTCDate()
-  a.setUTCDate(Math.min(day, end) + d)
-  return new Date(+a - 7 * 3600000).toISOString()
-}
-const F = [
-  'finance',
-  'documents',
-  'crm',
-  'quotations',
-  'targets',
-  'schedule',
-  'address',
-  'links',
-  'bonus'
-]
-const statusList = [
-  'Tiềm năng',
-  'Đang tư vấn',
-  'Chờ hồ sơ',
-  'Chờ thẩm định',
-  'Bổ sung hồ sơ',
-  'Đã duyệt',
-  'Chờ ký HĐ',
-  'Đã ký HĐ',
-  'Đã giải ngân',
-  'Không duyệt',
-  'Đang thu hồi'
-]
 const join =
   'select u.*,p.name as plan_name,p.price,p.features,p.active as plan_active,p.max_sessions from admin.users u left join admin.plans p on p.id=u.plan_id'
 const publicUser = u => {
@@ -308,33 +244,6 @@ async function publishDueFollowups () {
     }
   }
 }
-function pushEndpoint (value) {
-  const endpoint = text(value, 2048, true)
-  let url
-  try {
-    url = new URL(endpoint)
-  } catch {
-    throw fail(400, 'Địa chỉ push không hợp lệ')
-  }
-  const host = url.hostname.toLowerCase(),
-    supported =
-      host === 'fcm.googleapis.com' ||
-      host === 'push.services.mozilla.com' ||
-      host.endsWith('.push.services.mozilla.com') ||
-      host === 'push.apple.com' ||
-      host.endsWith('.push.apple.com') ||
-      host === 'notify.windows.com' ||
-      host.endsWith('.notify.windows.com')
-  check(
-    url.protocol === 'https:' &&
-      (!url.port || url.port === '443') &&
-      !url.username &&
-      !url.password &&
-      supported,
-    'Nhà cung cấp push không được hỗ trợ'
-  )
-  return url.href
-}
 const audit = (c, actor, action, target = '') =>
   c.query(
     'insert into admin.audit(actor_id,action,target,created_at) values($1,$2,$3,$4)',
@@ -486,18 +395,6 @@ app.post('/api/auth/login', async (req, res) => {
   res.cookie('nesta_session', r.t, cookie).json(publicUser(r.u))
 })
 // Public price catalog. Only the approved service-plan fields are exposed, not accounts or financial configuration.
-function publicContactUrl () {
-  const value = String(process.env.PUBLIC_CONTACT_URL || '').trim()
-  if (!value) return null
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' && !url.username && !url.password
-      ? url.href
-      : null
-  } catch {
-    return null
-  }
-}
 app.get('/api/public/plans', async (req, res) => {
   const rows = (
     await q(
@@ -512,7 +409,7 @@ app.get('/api/public/plans', async (req, res) => {
       ? F.filter(k => p.features.includes(k))
       : []
   }))
-  res.json({ plans, contactUrl: publicContactUrl() })
+  res.json({ plans, contactUrl: getPublicContactUrl() })
 })
 app.use('/api', async (req, res, next) => {
   if (!raw(req)) throw fail(401, 'Vui lòng đăng nhập')
@@ -666,53 +563,24 @@ app.get('/api/subscription/payments', async (req, res) =>
     ).rows
   )
 )
-app.get('/api/finance/packages', feature('finance'), async (req, res) =>
-  res.json(
-    Object.entries(await getPackages())
-      .filter(([, p]) => packageAvailable(p))
-      .map(([id, p]) => ({
-        id,
-        label: p.label,
-        insured: packageRequiresInsurance(p),
-        insuranceAllowed: packageSupportsInsurance(p)
-      }))
-  )
+const financeService = createFinanceService({
+  ageMonths,
+  calculate,
+  documents,
+  getConfigValue,
+  getPackages,
+  installmentSuggestions,
+  packageAvailable,
+  packageRequiresInsurance,
+  packageSupportsInsurance
+})
+app.use(
+  '/api/finance',
+  createFinanceRouter({
+    controller: createFinanceController(financeService),
+    feature
+  })
 )
-app.post('/api/finance/calculate', feature('finance'), async (req, res) => {
-  try {
-    res.json(calculate(req.body, await getPackages()))
-  } catch (e) {
-    throw fail(400, e.message)
-  }
-})
-app.post('/api/finance/suggestions', feature('finance'), async (req, res) => {
-  try {
-    res.json(installmentSuggestions(req.body, await getPackages()))
-  } catch (e) {
-    throw fail(400, e.message)
-  }
-})
-app.post('/api/finance/age', feature('finance'), (req, res) => {
-  try {
-    res.json({ months: ageMonths(req.body.dob) })
-  } catch (e) {
-    throw fail(400, e.message)
-  }
-})
-app.post('/api/finance/documents', feature('documents'), async (req, res) => {
-  try {
-    res.json(
-      documents(
-        req.body.loan,
-        req.body.dp,
-        req.body.vehicleType,
-        await getConfigValue('documents')
-      )
-    )
-  } catch (e) {
-    throw fail(400, e.message)
-  }
-})
 app.get('/api/links', feature('links'), async (req, res) =>
   res.json(
     ((await getConfigValue('links')) || [])
@@ -756,7 +624,7 @@ const code = s => {
   return s
 }
 async function address (path, body) {
-  if (!process.env.ADDRESS_API_KEY)
+  if (!env.addressApiKey)
     throw fail(503, 'Chưa cấu hình khóa API địa chỉ')
   try {
     const r = await fetch('https://tinhthanhpho.com/api/v1' + path, {
@@ -764,7 +632,7 @@ async function address (path, body) {
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + process.env.ADDRESS_API_KEY
+        Authorization: 'Bearer ' + env.addressApiKey
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(12000)
@@ -802,240 +670,16 @@ app.post('/api/address/convert', feature('address'), async (req, res) => {
     })
   )
 })
-function withPaidPeriods (customer, now = new Date()) {
-  if (!customer) return customer
-  const tenor = Number(customer.tenor || 0),
-    paymentDay = Number(customer.payment_day || 0),
-    disbursed = customer.disbursed_date
-      ? new Date(String(customer.disbursed_date).slice(0, 10) + 'T00:00:00Z')
-      : null
-  if (!tenor || !paymentDay || !disbursed || !Number.isFinite(+disbursed))
-    return { ...customer, paid_periods: 0, remaining_periods: tenor }
-  const today = new Date(new Date(now).toISOString().slice(0, 10) + 'T00:00:00Z')
-  let paid = 0
-  for (let month = 0; month < tenor; month++) {
-    const dueMonth = new Date(Date.UTC(disbursed.getUTCFullYear(), disbursed.getUTCMonth() + month, 1))
-    const lastDay = new Date(Date.UTC(dueMonth.getUTCFullYear(), dueMonth.getUTCMonth() + 1, 0)).getUTCDate()
-    const due = new Date(Date.UTC(dueMonth.getUTCFullYear(), dueMonth.getUTCMonth(), Math.min(paymentDay, lastDay)))
-    if (due >= disbursed && due <= today) paid++
-  }
-  paid = Math.min(paid, tenor)
-  return { ...customer, paid_periods: paid, remaining_periods: tenor - paid }
-}
-function customerInput (b) {
-  check(
-    ['MC', 'DL', 'Khác'].includes(b.product) && statusList.includes(b.status),
-    'Sản phẩm hoặc trạng thái không hợp lệ'
-  )
-  const group = text(b.bonus_group || '', 1),
-    tenor =
-      b.tenor === '' || b.tenor == null ? null : int(Number(b.tenor), 1, 120),
-    paymentDay =
-      b.payment_day === '' || b.payment_day == null
-        ? null
-        : int(Number(b.payment_day), 1, 31),
-    insured = Boolean(b.insured),
-    holiday = b.product === 'MC' && Boolean(b.holiday)
-  if (b.status === 'Đã giải ngân' && paymentDay === null)
-    check(paymentDay !== null, 'Vui lòng nhập ngày thanh toán hàng tháng')
-  if (b.status === 'Đã giải ngân' && ['MC', 'DL'].includes(b.product))
-    check(group && tenor !== null, 'Hợp đồng đã giải ngân cần có nhóm thưởng và kỳ hạn')
-  if (group)
-    check(
-      (b.product === 'MC'
-        ? ['A', 'B', 'C', 'D', 'E']
-        : b.product === 'DL'
-        ? ['A', 'B', 'C', 'D']
-        : []
-      ).includes(group),
-      'Nhóm thưởng không phù hợp với sản phẩm'
-    )
-  return [
-    text(b.name, 100, true),
-    text(b.phone || '', 30),
-    text(b.pos || '', 100),
-    b.product,
-    b.status,
-    int(b.loan),
-    date(b.contact_date),
-    b.status === 'Đã giải ngân' ? date(b.disbursed_date) : null,
-    text(b.contract_code || '', 80),
-    b.followup_date ? date(b.followup_date) : null,
-    text(b.note || '', 1000),
-    group,
-    tenor,
-    insured,
-    holiday,
-    paymentDay
-  ]
-}
-app.get('/api/customers', feature('crm'), async (req, res) => {
-  const page = int(Number(req.query.page || 1), 1, 100000),
-    size = int(Number(req.query.size || 20), 1, 100),
-    search =
-      '%' +
-      String(req.query.search || '')
-        .toLowerCase()
-        .slice(0, 100) +
-      '%'
-  const args = [req.user.id, search]
-  let where =
-    ' where user_id=$1 and (lower(name) like $2 or lower(phone) like $2 or lower(contract_code) like $2 or lower(pos) like $2)'
-  if (req.query.status) {
-    check(statusList.includes(req.query.status))
-    args.push(req.query.status)
-    where += ' and status=$' + args.length
-  }
-  if (req.query.month) {
-    args.push(month(req.query.month) + '%')
-    where += ' and contact_date like $' + args.length
-  }
-  const n = await one('select count(*) n from admin.customers' + where, args),
-    r = await q(
-      'select * from admin.customers' +
-        where +
-        ' order by id desc limit $' +
-        (args.length + 1) +
-        ' offset $' +
-        (args.length + 2),
-      [...args, size, (page - 1) * size]
-    )
-  res.json({ items: r.rows.map(customer => withPaidPeriods(customer)), total: Number(n.n), page, size })
-})
-app.post('/api/customers', feature('crm'), async (req, res) => {
-  const a = customerInput(req.body)
-  const customer = await one(
-    'insert into admin.customers(user_id,name,phone,pos,product,status,loan,contact_date,disbursed_date,contract_code,followup_date,note,bonus_group,tenor,insured,holiday,payment_day,paid_periods,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0,$18,$19) returning id',
-    [req.user.id, ...a, stamp(), stamp()]
-  )
-  await notifyUser(req.user.id, {
-    kind: 'customer_created',
-    title: 'Khách hàng mới',
-    body: 'Một khách hàng mới đã được thêm vào hồ sơ.',
-    dedupeKey: 'customer-created:' + customer.id,
-    url: '/#customers'
-  })
-  res.status(201).json(withPaidPeriods(await one(
-    'select * from admin.customers where id=$1',
-    [customer.id]
-  )))
-})
-app.get('/api/customers/:id', feature('crm'), async (req, res) => {
-  const r = await one(
-    'select * from admin.customers where id=$1 and user_id=$2',
-    [id(req.params.id), req.user.id]
-  )
-  if (!r) throw fail(404, 'Không tìm thấy khách hàng')
-  res.json(withPaidPeriods(r))
-})
-app.patch('/api/customers/:id', feature('crm'), async (req, res) => {
-  const a = customerInput(req.body),
-    customerId = id(req.params.id),
-    previous = await one(
-      'select status from admin.customers where id=$1 and user_id=$2',
-      [customerId, req.user.id]
-    )
-  if (!previous) throw fail(404, 'Không tìm thấy khách hàng')
-    const updatedAt = stamp()
-  const r = await q(
-      'update admin.customers set name=$1,phone=$2,pos=$3,product=$4,status=$5,loan=$6,contact_date=$7,disbursed_date=$8,contract_code=$9,followup_date=$10,note=$11,bonus_group=$12,tenor=$13,insured=$14,holiday=$15,payment_day=$16,paid_periods=0,updated_at=$17 where id=$18 and user_id=$19',
-      [...a, updatedAt, customerId, req.user.id]
-    )
-  if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
-  if (previous.status !== a[4])
-    await notifyUser(req.user.id, {
-      kind: 'customer_status_changed',
-      title: 'Cập nhật trạng thái khách hàng',
-      body: 'Trạng thái hồ sơ đã đổi thành: ' + a[4] + '.',
-      dedupeKey: 'customer-status:' + customerId + ':' + token(),
-      url: '/#customers'
-    })
-  res.json({ ok: true })
-})
-app.delete('/api/customers/:id', feature('crm'), async (req, res) => {
-  const r = await q('delete from admin.customers where id=$1 and user_id=$2', [
-    id(req.params.id),
-    req.user.id
-  ])
-  if (!r.rowCount) throw fail(404, 'Không tìm thấy khách hàng')
-  res.json({ ok: true })
-})
-app.get('/api/dashboard', feature('crm'), async (req, res) => {
-  const m = month(req.query.month || today().slice(0, 7))
-  const uid = req.user.id
-  const [contact, sales, target, recent, due] = await Promise.all([
-    q(
-      'select status,count(*) n from admin.customers where user_id=$1 and contact_date like $2 group by status',
-      [uid, m + '%']
-    ),
-    q(
-      "select product,sum(loan) amount,count(*) n from admin.customers where user_id=$1 and status='Đã giải ngân' and disbursed_date like $2 group by product",
-      [uid, m + '%']
-    ),
-    one('select mc,dl from admin.targets where user_id=$1 and month=$2', [
-      uid,
-      m
-    ]),
-    q(
-      'select id,name,product,status,loan,contact_date from admin.customers where user_id=$1 order by id desc limit 5',
-      [uid]
-    ),
-    one(
-      "select count(*) n from admin.customers where user_id=$1 and followup_date<=$2 and status not in ('Đã giải ngân','Không duyệt')",
-      [uid, today()]
-    )
-  ])
-  res.json({
-    month: m,
-    contact: contact.rows,
-    sales: sales.rows,
-    target: target || { mc: 0, dl: 0 },
-    recent: recent.rows,
-    due: Number(due.n)
-  })
-})
-app.get('/api/targets/:month', feature('targets'), async (req, res) => {
-  const summary = await bonusPeriodData(
-    req.user.id,
-    month(req.params.month),
-    'DL'
-  )
-  const percentages = targetAchievementPercentages(
-    summary.targets,
-    summary.actualByProduct
-  )
-  res.json({
-    ...summary.targets,
-    main_industry_percent: percentages.mainIndustryPercent,
-    total_percent: percentages.totalPercent
-  })
-})
-app.put('/api/targets/:month', feature('targets'), async (req, res) => {
-  const b = req.body,
-    decimal = (v, label) => {
-      const n = Number(v)
-      check(Number.isFinite(n) && n >= 0 && n <= 1000, label + ' không hợp lệ')
-      return n
-    }
-  await q(
-    'insert into admin.targets(user_id,month,mc,dl,mc_pr3,mc_pr6,mc_pr3_na,mc_pr6_na,dl_pr3,dl_pr6,dl_pr3_na,dl_pr6_na) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict(user_id,month) do update set mc=excluded.mc,dl=excluded.dl,mc_pr3=excluded.mc_pr3,mc_pr6=excluded.mc_pr6,mc_pr3_na=excluded.mc_pr3_na,mc_pr6_na=excluded.mc_pr6_na,dl_pr3=excluded.dl_pr3,dl_pr6=excluded.dl_pr6,dl_pr3_na=excluded.dl_pr3_na,dl_pr6_na=excluded.dl_pr6_na',
-    [
-      req.user.id,
-      month(req.params.month),
-      int(b.mc, 0, 1e10),
-      int(b.dl, 0, 1e10),
-      decimal(b.mc_pr3 ?? 95, 'MC PR3'),
-      decimal(b.mc_pr6 ?? 95, 'MC PR6'),
-      !!b.mc_pr3_na,
-      !!b.mc_pr6_na,
-      decimal(b.dl_pr3 ?? 95, 'DL PR3'),
-      decimal(b.dl_pr6 ?? 95, 'DL PR6'),
-      !!b.dl_pr3_na,
-      !!b.dl_pr6_na
-    ]
-  )
-  res.json({ ok: true })
-})
+const customerModel = createCustomerModel({ one, q }),
+  customerService = createCustomerService({
+    model: customerModel,
+    bonusPeriodData,
+    notifyUser,
+    targetAchievementPercentages,
+    token
+  }),
+  customerController = createCustomerController(customerService)
+app.use('/api', createCustomerRouter({ controller: customerController, feature }))
 const parseStoredJson = value =>
   typeof value === 'string' ? JSON.parse(value) : value
 async function bonusPeriodData (userId, period, scheme) {
@@ -1382,150 +1026,19 @@ app.delete('/api/quotes/:id', feature('quotations'), async (req, res) => {
   if (!r.rowCount) throw fail(404, 'Không tìm thấy báo giá')
   res.json({ ok: true })
 })
-app.get('/api/notifications/push-config', (req, res) =>
-  res.json({
-    enabled: pushConfigured,
-    publicKey: pushConfigured ? vapidPublicKey : null
+const notificationService = createNotificationService({
+  model: createNotificationModel({ one, q }),
+  pushConfigured,
+  pushPublicKey: vapidPublicKey,
+  today
+})
+app.use(
+  '/api',
+  createNotificationRouter({
+    controller: createNotificationController(notificationService),
+    feature
   })
 )
-app.post(
-  '/api/notifications/push-subscriptions',
-  async (req, res) => {
-    if (!pushConfigured)
-      throw fail(503, 'Thông báo push chưa được cấu hình trên máy chủ')
-    const subscription = req.body?.subscription,
-      endpoint = pushEndpoint(subscription?.endpoint),
-      p256dh = text(subscription?.keys?.p256dh, 256, true),
-      auth = text(subscription?.keys?.auth, 256, true)
-    check(
-      /^[A-Za-z0-9_-]+$/.test(p256dh) &&
-        /^[A-Za-z0-9_-]+$/.test(auth),
-      'Khóa push không hợp lệ'
-    )
-    const now = stamp()
-    await q(
-      'insert into admin.push_subscriptions(user_id,endpoint,p256dh,auth,created_at,updated_at) values($1,$2,$3,$4,$5,$5) on conflict(endpoint) do update set user_id=excluded.user_id,p256dh=excluded.p256dh,auth=excluded.auth,updated_at=excluded.updated_at',
-      [req.user.id, endpoint, p256dh, auth, now]
-    )
-    res.status(201).json({ ok: true })
-  }
-)
-app.delete(
-  '/api/notifications/push-subscriptions',
-  async (req, res) => {
-    const endpoint = pushEndpoint(req.body?.endpoint)
-    await q(
-      'delete from admin.push_subscriptions where user_id=$1 and endpoint=$2',
-      [req.user.id, endpoint]
-    )
-    res.json({ ok: true })
-  }
-)
-app.get('/api/notifications', feature('crm'), async (req, res) => {
-  const preference = (await one(
-    'select reminders,reminder_days,account_events from admin.preferences where user_id=$1',
-    [req.user.id]
-  )) || { reminders: true, reminder_days: 1, account_events: true }
-  const endDate = new Date(Date.now() + 7 * 3600000 + Number(preference.reminder_days || 0) * 86400000)
-    .toISOString()
-    .slice(0, 10)
-  const [reminders, events] = await Promise.all([
-    q(
-      "select c.id,c.name,c.followup_date,c.status,c.note,(n.customer_id is not null) as read from admin.customers c left join admin.notification_reads n on n.customer_id=c.id and n.user_id=c.user_id and n.followup_date=c.followup_date where c.user_id=$1 and c.followup_date between $2 and $3 and c.status not in ('Đã giải ngân','Không duyệt') order by c.followup_date limit 100",
-      [req.user.id, today(), endDate]
-    ),
-    q(
-      "select id,kind,title,body,url,created_at,read_at from admin.notification_events where user_id=$1 and kind<>'followup_due' order by created_at desc limit 100",
-      [req.user.id]
-    )
-  ])
-  const items = [
-    ...(preference.reminders ? reminders.rows.map(item => ({
-      ...item,
-      type: 'followup',
-      created_at: item.followup_date + 'T12:00:00.000Z'
-    })) : []),
-    ...events.rows.filter(item => preference.account_events || item.kind !== 'account').map(item => ({
-      ...item,
-      type: 'system',
-      read: !!item.read_at
-    }))
-  ]
-  items.sort(
-    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
-  )
-  res.json(items)
-})
-app.post('/api/notifications/read', feature('crm'), async (req, res) => {
-  const customerId = req.body?.customerId == null ? null : id(req.body.customerId)
-  const followupDate = req.body?.followupDate ? date(req.body.followupDate) : null
-  if (customerId && followupDate) {
-    await q(
-      'insert into admin.notification_reads(user_id,customer_id,followup_date) values($1,$2,$3) on conflict(user_id,customer_id,followup_date) do nothing',
-      [req.user.id, customerId, followupDate]
-    )
-  } else {
-  const preference = (await one(
-    'select reminder_days from admin.preferences where user_id=$1',
-    [req.user.id]
-  )) || { reminder_days: 1 }
-  const endDate = new Date(Date.now() + 7 * 3600000 + Number(preference.reminder_days) * 86400000)
-    .toISOString()
-    .slice(0, 10)
-  await q(
-    "insert into admin.notification_reads(user_id,customer_id,followup_date) select user_id,id,followup_date from admin.customers where user_id=$1 and followup_date between $2 and $3 and status not in ('Đã giải ngân','Không duyệt') on conflict(user_id,customer_id,followup_date) do nothing",
-    [req.user.id, today(), endDate]
-  )
-  await q(
-    'update admin.notification_events set read_at=$1 where user_id=$2 and read_at is null',
-    [stamp(), req.user.id]
-  )
-  }
-  res.json({ ok: true })
-})
-app.get('/api/notifications/:id/detail', feature('crm'), async (req, res) => {
-  const event = await one(
-    'select id,kind,title,body,url,created_at,read_at from admin.notification_events where id=$1 and user_id=$2',
-    [id(req.params.id), req.user.id]
-  )
-  if (!event) throw fail(404, 'Không tìm thấy thông báo')
-  res.json(event)
-})
-app.patch('/api/notifications/:id/read', feature('crm'), async (req, res) => {
-  const r = await q(
-    'update admin.notification_events set read_at=$1 where id=$2 and user_id=$3 and read_at is null',
-    [stamp(), id(req.params.id), req.user.id]
-  )
-  if (!r.rowCount) throw fail(404, 'Không tìm thấy thông báo')
-  res.json({ ok: true })
-})
-app.delete('/api/notifications/:id', feature('crm'), async (req, res) => {
-  const r = await q(
-    'delete from admin.notification_events where id=$1 and user_id=$2',
-    [id(req.params.id), req.user.id]
-  )
-  if (!r.rowCount) throw fail(404, 'Không tìm thấy thông báo')
-  res.json({ ok: true })
-})
-app.get('/api/settings', async (req, res) =>
-  res.json(
-    (await one(
-      'select dark,reminders,reminder_days,account_events from admin.preferences where user_id=$1',
-      [req.user.id]
-    )) || { dark: false, reminders: true, reminder_days: 1, account_events: true }
-  )
-)
-app.put('/api/settings', async (req, res) => {
-  const { dark, reminders, reminder_days, account_events } = req.body
-  check(typeof dark === 'boolean' && typeof reminders === 'boolean')
-  check(typeof account_events === 'boolean')
-  check(Number.isInteger(reminder_days) && reminder_days >= 0 && reminder_days <= 30)
-  await q(
-    'insert into admin.preferences(user_id,dark,reminders,reminder_days,account_events) values($1,$2,$3,$4,$5) on conflict(user_id) do update set dark=excluded.dark,reminders=excluded.reminders,reminder_days=excluded.reminder_days,account_events=excluded.account_events',
-    [req.user.id, dark, reminders, reminder_days, account_events]
-  )
-  res.json({ ok: true })
-})
 app.use('/api/admin', admin)
 app.get('/api/admin/bonus/config', async (req, res) => {
   const rows = await q(
@@ -1909,7 +1422,7 @@ app.get('/api/admin/config', async (req, res) => {
       x => x.key === 'schedule' && x.source === 'database'
     ),
     engine: sqlite ? 'sqlite' : 'postgresql',
-    addressConfigured: !!process.env.ADDRESS_API_KEY,
+    addressConfigured: !!env.addressApiKey,
     items
   })
 })
@@ -2026,11 +1539,11 @@ app.use((err, req, res, next) => {
   console.error(
     'Request failed:',
     err.code || err.name,
-    process.env.DEBUG_ERRORS === 'true' ? err.message : ''
+    env.debugErrors ? err.message : ''
   )
   res.status(500).json({ error: 'Lỗi hệ thống, vui lòng thử lại' })
 })
-if (process.env.AUTO_MIGRATE !== 'false') {
+if (env.autoMigrate) {
   await migrate()
   await migrateLegacyConfig()
 }
@@ -2043,7 +1556,7 @@ notificationSweep.unref()
 publishDueFollowups().catch(error =>
   console.error('Notification schedule failed', error.message)
 )
-const server = app.listen(port, process.env.HOST || '0.0.0.0', () =>
+const server = app.listen(port, env.host, () =>
   console.log(
     'HD RATE PRO v3.3.1 · http://localhost:' +
       port +

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import { env } from '../config/env.js';
 const demo=()=>({label:'MINH HỌA – không phải biểu lãi thực tế',rate:1,fee:12000,entries:[9,12,15,18,21,24,36].map(tenor=>({tenor}))});
-const read=name=>JSON.parse(fs.readFileSync(new URL('../private/'+name,import.meta.url),'utf8'));
-export function privateData(name){if(process.env.ENABLE_PRIVATE_DATA!=='true')return null;try{return read(name)}catch(e){if(e.code==='ENOENT')return null;throw e}}
-export function packages(){return process.env.ENABLE_DEMO_RATES==='true'?{'demo':demo()}:{};}
+const read=name=>JSON.parse(fs.readFileSync(new URL('../../private/'+name,import.meta.url),'utf8'));
+export function privateData(name){if(!env.enablePrivateData)return null;try{return read(name)}catch(e){if(e.code==='ENOENT')return null;throw e}}
+export function packages(){return env.enableDemoRates?{'demo':demo()}:{};}
 export function ageMonths(dob,now=new Date()){
  if(!dob)return null;
  if(!/^\d{4}-\d{2}-\d{2}$/.test(dob))throw Error('Ngày sinh không hợp lệ');
