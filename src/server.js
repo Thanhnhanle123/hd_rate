@@ -233,23 +233,30 @@ async function notifyUser (
   }
 }
 async function publishDueFollowups () {
-  const currentDate = today(),
-    previousDate = new Date(Date.now() + 7 * 3600000 - 86400000)
+  const currentDate = today()
+  const configs = (
+    await q(
+      "select c.user_id,coalesce(p.reminder_days,1) as reminder_days from admin.customers c left join admin.preferences p on p.user_id=c.user_id where c.followup_date is not null and c.status not in ('Đã giải ngân','Không duyệt') group by c.user_id,p.reminder_days"
+    )
+  ).rows
+  for (const config of configs) {
+    const endDate = new Date(Date.now() + 7 * 3600000 + Number(config.reminder_days) * 86400000)
       .toISOString()
-      .slice(0, 10),
-    due = (
+      .slice(0, 10)
+    const due = (
       await q(
-        "select c.id,c.user_id,c.followup_date from admin.customers c left join admin.preferences p on p.user_id=c.user_id left join admin.notification_reads r on r.user_id=c.user_id and r.customer_id=c.id and r.followup_date=c.followup_date where c.followup_date between $1 and $2 and c.status not in ('Đã giải ngân','Không duyệt') and coalesce(p.reminders,true)=true and r.customer_id is null order by c.followup_date,c.id limit 100",
-        [previousDate, currentDate]
+        "select c.id,c.user_id,c.followup_date from admin.customers c left join admin.preferences p on p.user_id=c.user_id left join admin.notification_reads r on r.user_id=c.user_id and r.customer_id=c.id and r.followup_date=c.followup_date where c.user_id=$1 and c.followup_date between $2 and $3 and c.status not in ('Đã giải ngân','Không duyệt') and coalesce(p.reminders,true)=true and r.customer_id is null order by c.followup_date,c.id limit 100",
+        [config.user_id, currentDate, endDate]
       )
     ).rows
-  for (const item of due)
-    await notifyUser(item.user_id, {
-      kind: 'followup_due',
-      title: 'Lịch chăm sóc khách hàng đến hạn',
-      body: 'Bạn có một lịch chăm sóc khách hàng cần xử lý.',
-      dedupeKey: 'followup:' + item.id + ':' + item.followup_date
-    })
+    for (const item of due)
+      await notifyUser(item.user_id, {
+        kind: 'followup_due',
+        title: 'Lịch chăm sóc khách hàng sắp đến hạn',
+        body: 'Bạn có lịch chăm sóc khách hàng vào ' + date(item.followup_date) + '.',
+        dedupeKey: 'followup:' + item.id + ':' + item.followup_date
+      })
+  }
 }
 function pushEndpoint (value) {
   const endpoint = text(value, 2048, true)
@@ -1335,10 +1342,17 @@ app.delete(
   }
 )
 app.get('/api/notifications', feature('crm'), async (req, res) => {
+  const preference = (await one(
+    'select reminders,reminder_days,account_events from admin.preferences where user_id=$1',
+    [req.user.id]
+  )) || { reminders: true, reminder_days: 1, account_events: true }
+  const endDate = new Date(Date.now() + 7 * 3600000 + Number(preference.reminder_days || 0) * 86400000)
+    .toISOString()
+    .slice(0, 10)
   const [reminders, events] = await Promise.all([
     q(
-      "select c.id,c.name,c.followup_date,c.status,c.note,(n.customer_id is not null) as read from admin.customers c left join admin.notification_reads n on n.customer_id=c.id and n.user_id=c.user_id and n.followup_date=c.followup_date where c.user_id=$1 and c.followup_date<=$2 and c.status not in ('Đã giải ngân','Không duyệt') order by c.followup_date limit 100",
-      [req.user.id, today()]
+      "select c.id,c.name,c.followup_date,c.status,c.note,(n.customer_id is not null) as read from admin.customers c left join admin.notification_reads n on n.customer_id=c.id and n.user_id=c.user_id and n.followup_date=c.followup_date where c.user_id=$1 and c.followup_date between $2 and $3 and c.status not in ('Đã giải ngân','Không duyệt') order by c.followup_date limit 100",
+      [req.user.id, today(), endDate]
     ),
     q(
       "select id,kind,title,body,url,created_at,read_at from admin.notification_events where user_id=$1 and kind<>'followup_due' order by created_at desc limit 100",
@@ -1346,12 +1360,12 @@ app.get('/api/notifications', feature('crm'), async (req, res) => {
     )
   ])
   const items = [
-    ...reminders.rows.map(item => ({
+    ...(preference.reminders ? reminders.rows.map(item => ({
       ...item,
       type: 'followup',
       created_at: item.followup_date + 'T12:00:00.000Z'
-    })),
-    ...events.rows.map(item => ({
+    })) : []),
+    ...events.rows.filter(item => preference.account_events || item.kind !== 'account').map(item => ({
       ...item,
       type: 'system',
       read: !!item.read_at
@@ -1363,30 +1377,64 @@ app.get('/api/notifications', feature('crm'), async (req, res) => {
   res.json(items)
 })
 app.post('/api/notifications/read', feature('crm'), async (req, res) => {
+  const customerId = req.body?.customerId == null ? null : id(req.body.customerId)
+  const followupDate = req.body?.followupDate ? date(req.body.followupDate) : null
+  if (customerId && followupDate) {
+    await q(
+      'insert into admin.notification_reads(user_id,customer_id,followup_date) values($1,$2,$3) on conflict(user_id,customer_id,followup_date) do nothing',
+      [req.user.id, customerId, followupDate]
+    )
+  } else {
+  const preference = (await one(
+    'select reminder_days from admin.preferences where user_id=$1',
+    [req.user.id]
+  )) || { reminder_days: 1 }
+  const endDate = new Date(Date.now() + 7 * 3600000 + Number(preference.reminder_days) * 86400000)
+    .toISOString()
+    .slice(0, 10)
   await q(
-    "insert into admin.notification_reads(user_id,customer_id,followup_date) select user_id,id,followup_date from admin.customers where user_id=$1 and followup_date<=$2 and status not in ('Đã giải ngân','Không duyệt') on conflict(user_id,customer_id,followup_date) do nothing",
-    [req.user.id, today()]
+    "insert into admin.notification_reads(user_id,customer_id,followup_date) select user_id,id,followup_date from admin.customers where user_id=$1 and followup_date between $2 and $3 and status not in ('Đã giải ngân','Không duyệt') on conflict(user_id,customer_id,followup_date) do nothing",
+    [req.user.id, today(), endDate]
   )
   await q(
     'update admin.notification_events set read_at=$1 where user_id=$2 and read_at is null',
     [stamp(), req.user.id]
   )
+  }
+  res.json({ ok: true })
+})
+app.patch('/api/notifications/:id/read', feature('crm'), async (req, res) => {
+  const r = await q(
+    'update admin.notification_events set read_at=$1 where id=$2 and user_id=$3 and read_at is null',
+    [stamp(), id(req.params.id), req.user.id]
+  )
+  if (!r.rowCount) throw fail(404, 'Không tìm thấy thông báo')
+  res.json({ ok: true })
+})
+app.delete('/api/notifications/:id', feature('crm'), async (req, res) => {
+  const r = await q(
+    'delete from admin.notification_events where id=$1 and user_id=$2',
+    [id(req.params.id), req.user.id]
+  )
+  if (!r.rowCount) throw fail(404, 'Không tìm thấy thông báo')
   res.json({ ok: true })
 })
 app.get('/api/settings', async (req, res) =>
   res.json(
     (await one(
-      'select dark,reminders from admin.preferences where user_id=$1',
+      'select dark,reminders,reminder_days,account_events from admin.preferences where user_id=$1',
       [req.user.id]
-    )) || { dark: false, reminders: true }
+    )) || { dark: false, reminders: true, reminder_days: 1, account_events: true }
   )
 )
 app.put('/api/settings', async (req, res) => {
-  const { dark, reminders } = req.body
+  const { dark, reminders, reminder_days, account_events } = req.body
   check(typeof dark === 'boolean' && typeof reminders === 'boolean')
+  check(typeof account_events === 'boolean')
+  check(Number.isInteger(reminder_days) && reminder_days >= 0 && reminder_days <= 30)
   await q(
-    'insert into admin.preferences(user_id,dark,reminders) values($1,$2,$3) on conflict(user_id) do update set dark=excluded.dark,reminders=excluded.reminders',
-    [req.user.id, dark, reminders]
+    'insert into admin.preferences(user_id,dark,reminders,reminder_days,account_events) values($1,$2,$3,$4,$5) on conflict(user_id) do update set dark=excluded.dark,reminders=excluded.reminders,reminder_days=excluded.reminder_days,account_events=excluded.account_events',
+    [req.user.id, dark, reminders, reminder_days, account_events]
   )
   res.json({ ok: true })
 })

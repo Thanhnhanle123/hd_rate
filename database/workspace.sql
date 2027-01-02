@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS admin.quote_terms (
   PRIMARY KEY(quote_id,tenor)
 );
 ALTER TABLE admin.quote_terms ENABLE ROW LEVEL SECURITY;
-CREATE TABLE IF NOT EXISTS admin.preferences(user_id BIGINT PRIMARY KEY REFERENCES admin.users(id) ON DELETE CASCADE,dark BOOLEAN NOT NULL DEFAULT FALSE,reminders BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS admin.preferences(user_id BIGINT PRIMARY KEY REFERENCES admin.users(id) ON DELETE CASCADE,dark BOOLEAN NOT NULL DEFAULT FALSE,reminders BOOLEAN NOT NULL DEFAULT TRUE,reminder_days INTEGER NOT NULL DEFAULT 1 CHECK (reminder_days BETWEEN 0 AND 30),account_events BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS admin.notification_reads(user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,customer_id BIGINT NOT NULL REFERENCES admin.customers(id) ON DELETE CASCADE,followup_date TEXT NOT NULL,PRIMARY KEY(user_id,customer_id,followup_date));
 CREATE TABLE IF NOT EXISTS admin.notification_events(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES admin.users(id) ON DELETE CASCADE,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,url TEXT NOT NULL DEFAULT '/#notifications',dedupe_key TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL,read_at TIMESTAMPTZ,UNIQUE(user_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS notification_events_user_idx ON admin.notification_events(user_id,created_at DESC);

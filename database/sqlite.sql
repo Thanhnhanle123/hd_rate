@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS quote_terms (
   total BIGINT NOT NULL CHECK(total=monthly*tenor),
   PRIMARY KEY(quote_id,tenor)
 );
-CREATE TABLE IF NOT EXISTS preferences(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,dark INTEGER NOT NULL DEFAULT 0,reminders INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS preferences(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,dark INTEGER NOT NULL DEFAULT 0,reminders INTEGER NOT NULL DEFAULT 1,reminder_days INTEGER NOT NULL DEFAULT 1,account_events INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS notification_reads(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,followup_date TEXT NOT NULL,PRIMARY KEY(user_id,customer_id,followup_date));
 CREATE TABLE IF NOT EXISTS notification_events(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,url TEXT NOT NULL DEFAULT '/#notifications',dedupe_key TEXT NOT NULL,created_at TEXT NOT NULL,read_at TEXT,UNIQUE(user_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS notification_events_user_idx ON notification_events(user_id,created_at);
